@@ -136,7 +136,7 @@ end
 
 """
     ElasticityInversion(structure, measured, association, sensitivity, invertedLayerNo;
-        anchorPolicy = :chained, rebindVelocityWindow = DEFAULT_REBIND_WINDOW,
+        anchorPolicy = :fixed, rebindVelocityWindow = DEFAULT_REBIND_WINDOW,
         includePseudoSAW = <the sensitivity's>, pointWeights = <the sensitivity's>,
         toleranceLevel = 2, lowerBound = [], upperBound = [], optimisedConstantRange = nothing,
         stepwise = true, macWarnThreshold = 0.7, limMatchScoreThresh = 0.5,
@@ -149,11 +149,14 @@ both default to the sensitivity's own and a contradicting `includePseudoSAW` err
 (`includePseudoSAWMismatch`); explicit weights must have one entry per data row of the
 sensitivity, in its row order. Bounds act on the transformed constants (one per independent
 constant). `optimisedConstantRange`: `nothing` (= `(1, nOptimisedConstants)`), `N` (= `(N, N)`)
-or `(first, last)`.
+or `(first, last)`. `anchorPolicy`: `:fixed` (default) compares every
+iterate with the association's own eigenvectors; `:chained` replaces them at every promoted
+evaluation, which lets a pseudo-SAW identity drift onto a neighbouring near-degenerate mode
+(ElasticityInversion.m, the property).
 """
 function ElasticityInversion(structure, measured, association,
                                sensitivity::SensitivityAnalysis, invertedLayerNo::Integer;
-                               anchorPolicy::Symbol = :chained,
+                               anchorPolicy::Symbol = :fixed,
                                rebindVelocityWindow::Real = DEFAULT_REBIND_WINDOW,
                                includePseudoSAW::Union{Nothing,Bool} = nothing,
                                pointWeights::Union{Nothing,AbstractVector{<:Real}} = nothing,

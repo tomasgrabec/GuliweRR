@@ -362,7 +362,9 @@ function appendLimiting(mc::ModeClassification, ritz, lim, sm::Vector{Significan
     end
     vLims = vcat(lim.shearLimVels, lim.longLimVel)
     wMax = maximum(_limitingWindow(ritz.vels, v)[2] for v in vLims)
-    U = calcDisplacement(ritz, wMax)                  # one displacement solve per angle
+    # one displacement solve per angle, into a task-scratch array: U is read by the
+    # association calls below and dropped, never stored in an entry
+    U = _calcDisplacement_scratch(ritz, wMax, :ModeClassification_appendLimiting_U)
     pols = hcat(reshape(lim.shearLimPols, 3, :), vec(lim.longLimPol))
     # each shear limit, then the longitudinal one; a degenerate group (one velocity,
     # orthogonal polarisations: the shear pair at an acoustic axis) jointly

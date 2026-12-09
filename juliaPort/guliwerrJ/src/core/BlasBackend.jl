@@ -12,12 +12,19 @@
 # that goes through LBT -- `eigen`, `cholesky`, `mul!`, and the hand-written `zhegst`
 # `ccall` in RitzSolver.jl -- follows the switch; nothing else in the package changes.
 #
-# Non-Apple systems: `_init_blas_backend!` does nothing (`@static if Sys.isapple()`), and
-# OpenBLAS runs exactly as before.
+# Intel CPUs (Linux, Windows): when MKL.jl is installed in the user's environment, GuliwerrJ
+# loads it (`Base.require`, from `__init__`); MKL.jl's own `__init__` forwards LBT to MKL
+# (LP64 + ILP64, threading layer). MKL.jl is NOT a dependency, not even a weak one: it is a
+# large download, useless on Apple silicon, and slower than OpenBLAS on AMD (measured:
+# 44-core Xeon 1.04-1.33x faster than the fixed OpenBLAS; Ryzen 9950X3D 0.7-1.06x, MKL's generic
+# path). So installing MKL.jl is the user's opt-in, and the CPU decides. AMD and other CPUs keep
+# OpenBLAS unless forced (`GULIWERRJ_BLAS=mkl`). MKL loaded by the user before or after GuliwerrJ
+# is seen too: `blasBackend()` re-reads LBT's forwarding.
 #
 # Opt-out: environment variable `GULIWERRJ_BLAS=openblas`, read when GuliwerrJ loads, skips
 # the forwarding -- for debugging and for regression comparison. Results differ between the
-# two backends at round-off level only (eigenvalues ~1e-11 relative).
+# backends at round-off level only (eigenvalues ~1e-11 relative). `GULIWERRJ_BLAS=mkl` forces
+# MKL on any non-Apple CPU (comparisons on AMD).
 #
 # WHY NOT AppleAccelerate.jl (the obvious package, which does the same two `lbt_forward`
 # calls in its `__init__`): its AbstractFFTs extension, active whenever FFTW is loaded,
@@ -37,12 +44,23 @@
 # So pinning BLAS around a threaded loop needs two parts: `with_blas_threads` (OpenBLAS + the
 # calling thread's Accelerate mode) around the loop, and `with_task_blas_single` inside each
 # task's body, which sets and restores the Accelerate mode of the thread the task runs on.
+# - MKL: LBT knows only MKL's BLAS-DOMAIN setter (`MKL_Domain_Set_Num_Threads`), so
+#   `BLAS.set_num_threads(1)` leaves MKL's LAPACK (the eigensolvers, most of the time) on its
+#   own pool -- the oversubscription seen as jNUM6/MKLW (0.25-0.45x). MKL's count is
+#   process-wide (not per OS thread), so `with_blas_threads` also calls `MKL_Set_Num_Threads`
+#   (all domains) directly. Processes whose BLAS was already at one thread before the switch
+#   (Distributed workers, through `disable_library_threading`), and workers where the user
+#   loaded MKL first, get MKL pinned to 1 when it loads, unless `MKL_NUM_THREADS` is set; a
+#   worker started with `enable_threaded_blas = true` keeps MKL's default.
 # =========================================================================================
 
 using LinearAlgebra: BLAS
 using Base.Libc.Libdl: dlopen_e, dlsym_e
 
-"Environment variable read at load time: `openblas` opts out of Apple Accelerate on macOS."
+"""
+Environment variable read at load time: `openblas` opts out of Apple Accelerate (macOS) and of
+MKL (Intel); `mkl` forces MKL on any non-Apple CPU when MKL.jl is installed.
+"""
 const BLAS_ENV_VAR = "GULIWERRJ_BLAS"
 
 const _LIBACCELERATE = "/System/Library/Frameworks/Accelerate.framework/Accelerate"
@@ -52,19 +70,255 @@ const _ACCEL_THREAD_API = Ref(false)
 const _ACCEL_MULTI_THREADED  = Cint(0)   # vecLib thread_api.h: BLAS_THREADING_MULTI_THREADED
 const _ACCEL_SINGLE_THREADED = Cint(1)   #                      BLAS_THREADING_SINGLE_THREADED
 
+"MKL.jl's package UUID (the wrapper that forwards LBT to MKL_jll's `libmkl_rt`)."
+const _MKL_UUID = Base.UUID("33e6dc65-8f57-5167-99aa-e5a354878fb2")
+const _MKL_HANDLE = Ref{Ptr{Cvoid}}(C_NULL)   # dlopen handle of the forwarded libmkl_rt
+const _UNPINNED_WARNED = Threads.Atomic{Bool}(false)  # MKLW warning: once per process (atomic: threads)
+
 """
     blasBackend() -> Symbol
 
 The BLAS/LAPACK library GuliwerrJ's dense linear algebra runs on in this process:
-`:accelerate` (Apple Accelerate, the default on macOS 13.4+) or `:openblas` (every other
-platform, older macOS, or the opt-out `ENV["GULIWERRJ_BLAS"] = "openblas"` set before
-`using GuliwerrJ`). Results of the two agree to round-off (~1e-11 relative on eigenvalues),
-not bitwise.
+`:accelerate` (Apple Accelerate, the default on macOS 13.4+), `:mkl` (Intel MKL: the default
+on Intel CPUs when MKL.jl is installed in your environment, or MKL.jl loaded by you), or
+`:openblas` (everything else, or the opt-out `ENV["GULIWERRJ_BLAS"] = "openblas"` set before
+`using GuliwerrJ`). Results agree to round-off (~1e-11 relative on eigenvalues), not bitwise.
 """
-blasBackend() = _BLAS_BACKEND[]
+function blasBackend()
+    b = _BLAS_BACKEND[]
+    b === :openblas && _mkl_forwarded() && return :mkl   # MKL.jl loaded after GuliwerrJ
+    return b
+end
 
 _accelerate_forwarded() =
     any(l -> occursin("Accelerate", l.libname), BLAS.get_config().loaded_libs)
+
+"libblastrampoline forwards to MKL (`libmkl_rt`), whoever loaded it."
+_mkl_forwarded() =
+    any(l -> occursin("mkl", lowercase(basename(l.libname))), BLAS.get_config().loaded_libs)
+
+# -----------------------------------------------------------------------------------------
+# Choice of library -- pure functions (tested on any machine, no MKL needed)
+# -----------------------------------------------------------------------------------------
+
+"""
+    _cpu_vendor(model::AbstractString) -> Symbol
+
+`:intel`, `:amd`, `:apple` or `:other` from a CPU model string (`Sys.cpu_info()[1].model`:
+Linux `/proc/cpuinfo`, Windows registry, macOS sysctl).
+"""
+function _cpu_vendor(model::AbstractString)
+    m = lowercase(model)
+    occursin("intel", m) && return :intel
+    (occursin("amd", m) || occursin("ryzen", m) || occursin("epyc", m)) && return :amd
+    occursin("apple", m) && return :apple
+    return :other
+end
+_cpu_vendor() = try
+    _cpu_vendor(Sys.cpu_info()[1].model)
+catch
+    :other
+end
+
+"""
+    _choose_blas(; isapple, vendor, mklInstalled, mklLoaded, req) -> (backend, warning)
+
+Pure decision. `backend` is `:accelerate` (macOS; the forwarding may still fail later),
+`:mkl` (use MKL: load MKL.jl unless `mklLoaded`) or `:openblas`; `warning` is a message or
+`nothing`. `req` is the raw value of `GULIWERRJ_BLAS`. MKL is chosen automatically only on
+Intel with MKL.jl installed; `req = "mkl"` forces it on any non-Apple CPU; MKL already
+forwarded by another package stays (it cannot be undone without its own opt-out).
+"""
+function _choose_blas(; isapple::Bool, vendor::Symbol, mklInstalled::Bool,
+                        mklLoaded::Bool, req::AbstractString)
+    r = lowercase(strip(req))
+    warn = nothing
+    if !(r in ("", "accelerate", "openblas", "mkl"))
+        warn = "$BLAS_ENV_VAR='$req' not recognised (use 'openblas', 'mkl' or " *
+               "'accelerate'); using the default."
+        r = ""
+    end
+    if isapple
+        if r == "mkl"
+            warn = "$BLAS_ENV_VAR=mkl: MKL is not used on macOS; using the default " *
+                   "(Apple Accelerate)."
+            r = ""
+        end
+        return (r == "openblas" ? :openblas : :accelerate), warn
+    end
+    if r == "accelerate"
+        warn = "$BLAS_ENV_VAR=accelerate: Apple Accelerate exists only on macOS; using the default."
+        r = ""
+    end
+    if mklLoaded
+        r == "openblas" &&
+            return :mkl, "$BLAS_ENV_VAR=openblas, but MKL was already forwarded by another " *
+                         "package (MKL.jl); it stays active."
+        return :mkl, warn
+    end
+    r == "openblas" && return :openblas, warn
+    if r == "mkl"
+        mklInstalled && return :mkl, warn
+        return :openblas, "$BLAS_ENV_VAR=mkl, but MKL.jl is not installed in this " *
+                          "environment (`import Pkg; Pkg.add(\"MKL\")`); BLAS/LAPACK stay on OpenBLAS."
+    end
+    return ((vendor === :intel && mklInstalled) ? :mkl : :openblas), warn
+end
+
+"""
+    _mkl_pin_at_switch(; isWorker, prevThreads, envSet, mklPreloaded) -> Union{Nothing,Int}
+
+Pure decision: the thread count to give MKL right after it is forwarded, or `nothing` to leave
+MKL's own default. 1 when BLAS already ran on one thread before the switch (`prevThreads == 1`:
+Distributed's `disable_library_threading` in a worker, or `OPENBLAS_NUM_THREADS=1`), so the
+process keeps the single-threaded BLAS it asked for; a worker started with
+`addprocs(...; enable_threaded_blas = true)` has more and keeps MKL's default. Also 1 in a worker
+where MKL was loaded before GuliwerrJ (`mklPreloaded`): Distributed's pin then went to OpenBLAS,
+and `prevThreads` is already MKL's own default, so it cannot tell. An explicit `MKL_NUM_THREADS`
+(`envSet`) always wins.
+"""
+_mkl_pin_at_switch(; isWorker::Bool, prevThreads::Integer, envSet::Bool, mklPreloaded::Bool) =
+    envSet ? nothing : ((prevThreads == 1 || (isWorker && mklPreloaded)) ? 1 : nothing)
+
+"""
+    _unpinned_warning(lib, libThreads, ompSet) -> Union{Nothing,String}
+
+Pure decision for the MKLW warning, checked inside `with_blas_threads(1)`: `lib` is
+`:openblas`, `:accelerate`, `:mkl` or `:other` (AOCL, BLIS, ...: libraries GuliwerrJ does not
+pin), `libThreads` the library's own thread count after the pin (`nothing` if unknown),
+`ompSet` whether `OMP_NUM_THREADS` or `BLIS_NUM_THREADS` is set.
+"""
+function _unpinned_warning(lib::Symbol, libThreads, ompSet::Bool)
+    if lib === :mkl && libThreads isa Integer && libThreads > 1
+        return "GuliwerrJ could not pin MKL to one thread (it reports $libThreads), so " *
+               "parallel runs oversubscribe the cores. Set MKL_NUM_THREADS=1 before starting " *
+               "Julia (and in `addprocs(...; env = [\"MKL_NUM_THREADS\" => \"1\"])`); pitfallsJ.md jNUM6."
+    elseif lib === :other && !ompSet
+        return "the active BLAS/LAPACK library is neither OpenBLAS, Accelerate nor MKL, and " *
+               "GuliwerrJ cannot pin its threads, so parallel runs may oversubscribe the cores. " *
+               "Set OMP_NUM_THREADS=1 and BLIS_NUM_THREADS=1 before starting Julia (also for " *
+               "workers); pitfallsJ.md jNUM6."
+    end
+    return nothing
+end
+
+# -----------------------------------------------------------------------------------------
+# MKL: loading and threads
+# -----------------------------------------------------------------------------------------
+
+"MKL.jl is resolvable in the active environment stack (installed, not necessarily loaded)."
+function _mkl_installed()
+    try
+        pkg = Base.identify_package("MKL")
+        return pkg !== nothing && pkg.uuid == _MKL_UUID
+    catch
+        return false
+    end
+end
+
+"Load MKL.jl (its `__init__` forwards LBT). A reason string when MKL is not active after it."
+function _load_mkl!()
+    pkg = Base.identify_package("MKL")
+    (pkg === nothing || pkg.uuid != _MKL_UUID) && return "MKL.jl not found"
+    try
+        Base.require(pkg)
+    catch e
+        return "loading MKL.jl failed: " * sprint(showerror, e)
+    end
+    _mkl_forwarded() ||
+        return "MKL.jl loaded, but libblastrampoline does not forward to MKL " *
+               "(MKL_jll not available on this platform?)"
+    return nothing
+end
+
+"dlopen handle of the forwarded libmkl_rt (`C_NULL` when MKL is not forwarded)."
+function _mkl_lib()
+    _MKL_HANDLE[] != C_NULL && return _MKL_HANDLE[]
+    for l in BLAS.get_config().loaded_libs
+        occursin("mkl", lowercase(basename(l.libname))) || continue
+        h = dlopen_e(l.libname)
+        (h == C_NULL || dlsym_e(h, "MKL_Set_Num_Threads") == C_NULL) && continue
+        _MKL_HANDLE[] = h
+        return h
+    end
+    return C_NULL
+end
+
+"MKL's own thread count (all domains); `nothing` when MKL is not forwarded."
+function _mkl_get_threads()
+    h = _mkl_lib()
+    h == C_NULL && return nothing
+    return Int(ccall(dlsym_e(h, "MKL_Get_Max_Threads"), Cint, ()))
+end
+
+"Set MKL's thread count for all domains (BLAS and LAPACK); no-op when MKL is not forwarded."
+function _mkl_set_threads!(n::Integer)
+    h = _mkl_lib()
+    h == C_NULL && return nothing
+    ccall(dlsym_e(h, "MKL_Set_Num_Threads"), Cvoid, (Cint,), n)
+    return nothing
+end
+
+"Which library runs BLAS/LAPACK now: `:accelerate`, `:mkl`, `:openblas` or `:other`."
+function _blas_lib_kind()
+    b = blasBackend()
+    b === :openblas && !_openblas_active() && return :other
+    return b
+end
+
+"""
+    _lib_num_threads() -> Union{Int,Nothing}
+
+The active library's OWN thread count: MKL's `MKL_Get_Max_Threads` (all domains), otherwise
+`BLAS.get_num_threads()` (what LBT reports). For checks, not for users.
+"""
+_lib_num_threads() = blasBackend() === :mkl ? _mkl_get_threads() : BLAS.get_num_threads()
+
+"One warning per process when a `with_blas_threads(1)` pin did not reach the library (MKLW)."
+function _check_pinned_once()
+    _UNPINNED_WARNED[] && return nothing
+    lib = _blas_lib_kind()
+    (lib === :openblas || lib === :accelerate) && return nothing
+    msg = _unpinned_warning(lib, _lib_num_threads(),
+                            haskey(ENV, "OMP_NUM_THREADS") || haskey(ENV, "BLIS_NUM_THREADS"))
+    msg === nothing && return nothing
+    Threads.atomic_xchg!(_UNPINNED_WARNED, true) && return nothing
+    @warn "GuliwerrJ: " * msg
+    return nothing
+end
+
+"Non-Apple part of `_init_blas_backend!`: OpenBLAS, or MKL on Intel when MKL.jl is installed."
+function _init_blas_nonapple!(req::AbstractString)
+    prevThreads = BLAS.get_num_threads()          # before any switch (OpenBLAS's count)
+    loaded = _mkl_forwarded()
+    choice, warn = _choose_blas(; isapple = false, vendor = _cpu_vendor(),
+                                mklInstalled = !loaded && _mkl_installed(),
+                                mklLoaded = loaded, req = req)
+    warn === nothing || @warn "GuliwerrJ: " * warn
+    if choice === :mkl && !loaded
+        if ccall(:jl_generating_output, Cint, ()) == 1
+            choice = :openblas                    # precompiling a dependent: never load MKL here
+        else
+            why = _load_mkl!()
+            if why !== nothing
+                @warn "GuliwerrJ: MKL not used ($why); BLAS/LAPACK stay on OpenBLAS."
+                choice = :openblas
+            end
+        end
+    end
+    _BLAS_BACKEND[] = choice
+    if choice === :mkl
+        pin = _mkl_pin_at_switch(; isWorker = Base.JLOptions().worker != 0,
+                                 prevThreads = prevThreads,
+                                 envSet = haskey(ENV, "MKL_NUM_THREADS"),
+                                 mklPreloaded = loaded)
+        if pin !== nothing
+            BLAS.set_num_threads(pin)              # MKL's BLAS domain, through LBT
+            _mkl_set_threads!(pin)                 # all domains (LAPACK too)
+        end
+    end
+    return choice
+end
 
 "macOS product version from the system plist (`nothing` if it cannot be read)."
 function _macos_version()
@@ -103,14 +357,12 @@ end
 
 "Called from `CoreTypes.__init__`: settle the backend once per process."
 function _init_blas_backend!()
+    req = get(ENV, BLAS_ENV_VAR, "")
     @static if Sys.isapple()
-        req = lowercase(strip(get(ENV, BLAS_ENV_VAR, "")))
-        if !(req in ("", "accelerate", "openblas"))
-            @warn "GuliwerrJ: $BLAS_ENV_VAR='$(ENV[BLAS_ENV_VAR])' not recognised " *
-                  "(use 'accelerate' or 'openblas'); using Apple Accelerate."
-            req = ""
-        end
-        if req == "openblas"
+        choice, warn = _choose_blas(; isapple = true, vendor = :apple, mklInstalled = false,
+                                    mklLoaded = false, req = req)
+        warn === nothing || @warn "GuliwerrJ: " * warn
+        if choice === :openblas
             if _accelerate_forwarded()   # another package (e.g. AppleAccelerate.jl) did it
                 @warn "GuliwerrJ: $BLAS_ENV_VAR=openblas, but Apple Accelerate was already " *
                       "forwarded by another package; it stays active."
@@ -133,6 +385,8 @@ function _init_blas_backend!()
             @warn "GuliwerrJ: Apple Accelerate not used ($why); BLAS/LAPACK stay on OpenBLAS."
             _BLAS_BACKEND[] = :openblas
         end
+    else
+        _init_blas_nonapple!(req)
     end
     return _BLAS_BACKEND[]
 end
@@ -165,5 +419,67 @@ switch is per OS thread (this file's header); under OpenBLAS (one process-wide t
 already set by `with_blas_threads`) it is just `f()`.
 """
 with_task_blas_single(f) = _with_accel_threads(f, 1)
+
+# -----------------------------------------------------------------------------------------
+# OLD OPENBLAS ALLOCATOR LOCK -- warned about once at load.
+# OpenBLAS_jll 0.3.30+0 (bundled with Julia <= 1.13.3) takes one process-wide lock in its
+# memory allocator on every call, so Julia THREADS stop scaling at ~8 (worker processes are
+# not affected). 0.3.30+1 (Julia 1.13.4, OpenBLAS PR #6105) fixes it. Measured: a
+# 44-core Xeon ritzSens at 44 threads 365 -> 1498 dir/s, inversion
+# 0.30 -> 1.06 items/s; M4 Pro at 12 threads 756 -> 1867 dir/s. The check reads the jll's own
+# version, not `VERSION`, since a patched jll can come with any Julia. Apple Accelerate and
+# MKL/AOCL (whatever libblastrampoline forwards to other than OpenBLAS) are not affected.
+# MKL that GuliwerrJ loads itself (Intel, MKL.jl installed) is forwarded before this check, so
+# such a session never warns. Limitation: MKL.jl loaded by the user AFTER GuliwerrJ comes too
+# late -- the warning was already shown (only Julia <= 1.13.3, and only where GuliwerrJ does
+# not load MKL itself: AMD, or the opt-out).
+# -----------------------------------------------------------------------------------------
+
+"First OpenBLAS_jll build without the process-wide allocator lock (Julia 1.13.4)."
+const _OPENBLAS_LOCK_FIXED = v"0.3.30+1"
+const _OPENBLAS_JLL_PKGID =
+    Base.PkgId(Base.UUID("4536629a-c528-5b80-bd46-f80d51c5b363"), "OpenBLAS_jll")
+
+"Version of the loaded OpenBLAS_jll (a transitive stdlib, not a dependency), `nothing` if unknown."
+function _openblas_jll_version()
+    try
+        m = get(Base.loaded_modules, _OPENBLAS_JLL_PKGID, nothing)
+        if m !== nothing
+            v = pkgversion(m)
+            v === nothing || return v
+        end
+        txt = read(joinpath(Sys.STDLIB, "OpenBLAS_jll", "Project.toml"), String)
+        r = match(r"(?m)^version\s*=\s*\"([^\"]+)\"", txt)
+        return r === nothing ? nothing : VersionNumber(r.captures[1])
+    catch
+        return nothing
+    end
+end
+
+"OpenBLAS is what libblastrampoline actually forwards to (not Accelerate, MKL or AOCL)."
+function _openblas_active()
+    blasBackend() === :openblas || return false
+    libs = BLAS.get_config().loaded_libs
+    return !isempty(libs) && all(l -> occursin("openblas", lowercase(l.libname)), libs)
+end
+
+"""
+    _openblas_lock_affected(active::Bool, ver) -> Bool
+
+Pure decision: the active BLAS is OpenBLAS (`active`) and its jll version `ver` predates
+the allocator-lock fix. An unknown version (`nothing`) never warns.
+"""
+_openblas_lock_affected(active::Bool, ver) =
+    active && ver isa VersionNumber && ver < _OPENBLAS_LOCK_FIXED
+
+"Called from `CoreTypes.__init__` after `_init_blas_backend!`: one warning per process."
+function _warn_openblas_lock()
+    ver = _openblas_jll_version()
+    _openblas_lock_affected(_openblas_active(), ver) || return false
+    @warn "GuliwerrJ: OpenBLAS_jll $ver has a process-wide allocator lock, so Julia threads " *
+          "scale poorly beyond ~8. Use Julia >= 1.13.4 (`juliaup add 1.13.4`), or worker " *
+          "processes instead of threads (largeCalculationsJ.md; pitfallsJ.md jNUM7)."
+    return true
+end
 
 export blasBackend, with_task_blas_single, BLAS_ENV_VAR

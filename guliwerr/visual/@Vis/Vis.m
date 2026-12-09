@@ -31,10 +31,10 @@ classdef Vis
 
         %%% Green's-function / dispersion maps
         [hOut, hAx, hCb]   = plotGreenMap(sweepResult, scaleMode, climRange, plotType, hAx, component)
-        [hOut, hAx]        = plotDispersionMap(sweepResult, omegaIdx, scaleMode, climRange, plotType, hAx)
+        [hOut, hAx]        = plotDispersionMap(sweepResult, omegaIdx, scaleMode, climRange, plotType, hAx, polarRange)
         [hLines, hAx, hBg] = plotDispersionCurves(sweepResult, curveType, angleIdx, showRitzBranches, showGreenBackground, scaleMode, climRange, hAx)
         [hLines, hAx, hChristLines] = plotDispersionCurvesPlate(sweepResult, curveType, angleIdx, colorMode, confidenceThresh, showChristoffelBounds, hAx)
-        [hOut, hAx]        = plotPolarHeatmap(angles, radius, C, hAx)
+        [hOut, hAx]        = plotPolarHeatmap(angles, radius, C, hAx, angRange, radRange)
 
         %%% Grid helpers
         [xEdges, yEdges, CPadded] = pcolorCenteredGrid(x, y, C)

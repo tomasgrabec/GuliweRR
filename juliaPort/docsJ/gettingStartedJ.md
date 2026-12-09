@@ -6,7 +6,8 @@ to a first plot. After that, continue with `quickStartJ.md` and the tutorials.
 
 ## 1. Install Julia
 
-Use **juliaup**, Julia's version manager (Julia 1.13 or newer).
+Use **juliaup**, Julia's version manager (Julia 1.13 or newer; 1.13.4 or newer recommended —
+older 1.13 releases ship an OpenBLAS whose threads scale poorly, `pitfallsJ.md` jNUM7).
 
 - macOS / Linux, in a terminal:
   ```
@@ -48,6 +49,9 @@ Always start Julia in your environment **with threads** — Julia's threads are 
 cd ~/guliwerrWork
 julia --project=. -t auto
 ```
+
+`-t auto` takes every core. If other calculations are already running on the machine, give
+`-t` only the free cores instead (`largeCalculationsJ.md` §7).
 
 ```julia
 using GuliwerrJ, GLMakie

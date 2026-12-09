@@ -54,6 +54,7 @@ export GreenSexticPrepass, green_sextic_prepass, green_layer_setup, green_layers
        OMEGA_TOLERANCE, ZERO_TOLERANCE, LIMITING_ABSORPTION_ETA,
        NEAR_ISO_ANGLE_STEP, NEAR_ISO_WARN_THRESH
 export calc_traction_cols, calc_gfull_from_partial_waves, build_bc_matrix,
-       green_component, green_gfull, DISP_FIELD_NDEPTH, DISP_FIELD_MAX_DEPTH, GREEN_CHUNK
+       green_component, green_gfull, GreenSetup, green_setup,
+       DISP_FIELD_NDEPTH, DISP_FIELD_MAX_DEPTH, GREEN_CHUNK
 
 end # module Solvers

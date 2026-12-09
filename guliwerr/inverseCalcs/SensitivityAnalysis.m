@@ -255,11 +255,22 @@ classdef SensitivityAnalysis
                 rowsCell = cell(numel(uniqueAngles), 1);
                 idxCell  = cell(numel(uniqueAngles), 1);
                 if useP
+                    %%% Deferred once-warnings, as in CalcCommon.forEachElement (OnceWarning)
+                    ws      = warning;
+                    pending = cell(numel(uniqueAngles), 1);
                     parfor ia = 1:numel(uniqueAngles)
-                        [rowsCell{ia}, idxCell{ia}] = SensitivityAnalysis.ritzRowsAtAngle( ...
-                            structure, invertedLayerNo, dKdC_cell, N, uniqueAngles(ia), ...
-                            association, ritzIdxGlobal, includeSet); %#ok<PFBNS>
+                        OnceWarning.beginDeferred(ws);
+                        try
+                            [rowsCell{ia}, idxCell{ia}] = SensitivityAnalysis.ritzRowsAtAngle( ...
+                                structure, invertedLayerNo, dKdC_cell, N, uniqueAngles(ia), ...
+                                association, ritzIdxGlobal, includeSet);
+                        catch err
+                            OnceWarning.endDeferred();
+                            rethrow(err);
+                        end
+                        pending{ia} = OnceWarning.endDeferred();
                     end
+                    OnceWarning.flush(pending);
                 else
                     for ia = 1:numel(uniqueAngles)
                         [rowsCell{ia}, idxCell{ia}] = SensitivityAnalysis.ritzRowsAtAngle( ...

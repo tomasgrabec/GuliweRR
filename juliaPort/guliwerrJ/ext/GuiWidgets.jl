@@ -121,6 +121,46 @@ function guiSetStatusError!(label::Label, msg::AbstractString)
     return nothing
 end
 
+"""
+    guiFormatNumber(x::Real) -> String
+
+A number as the short, readable text of a viewer label: 4 significant digits, no exponent for
+`1e-4 <= |x| < 1e7`, trailing zeros dropped (`10000 -> "10000"`, `3500 -> "3500"`,
+`12.5 -> "12.5"`, `0.0025 -> "0.0025"`, `3 -> "3"`). Outside that range the compact exponent
+form of C's `%.4g` is kept (`1.235e+07`, `1e-05`). Port of `GuiCommon.formatNumber`, which
+prints the same strings; the exponent form is spelled out by hand so the extension needs no
+`Printf` dependency (the package avoids it). The unit is not this function's business:
+wavelengths are in whatever unit `realThickness` was given in.
+
+`round(x; sigdigits = 4)` alone printed `10000.0` for a wavelength of 10000 -- this is the fix.
+"""
+function guiFormatNumber(x::Real)
+    xf = Float64(x)
+    isnan(xf) && return "NaN"
+    isinf(xf) && return xf > 0 ? "Inf" : "-Inf"
+    xf == 0 && return "0"
+    r  = round(xf; sigdigits = 4)
+    ar = abs(r)
+    if 1e4 <= ar < 1e7
+        return string(Int(r))
+    elseif 1e-4 <= ar < 1e4
+        s = string(r)
+        return endswith(s, ".0") ? s[1:end-2] : s
+    end
+    # exponent form, as C's %.4g: d[.ddd]e[+-]XX with trailing zeros stripped
+    e  = floor(Int, log10(ar))
+    mi = round(Int, ar / 10.0^(e - 3))
+    if mi >= 10000
+        mi = div(mi, 10); e += 1
+    elseif mi < 1000
+        mi *= 10; e -= 1
+    end
+    d = rstrip(string(mi), '0')
+    mant = length(d) > 1 ? d[1:1] * "." * d[2:end] : d
+    expo = (e < 0 ? "-" : "+") * lpad(string(abs(e)), 2, '0')
+    return (r < 0 ? "-" : "") * mant * "e" * expo
+end
+
 # Legends drawn on an axis by `extAxisLegend!`, so a redraw can delete them (`guiEmptyAxis!`).
 const _AXIS_LEGENDS = WeakKeyDict{Axis,Vector{Legend}}()
 
@@ -267,10 +307,11 @@ and the per-plotted-object `ButtonDownFcn` re-attachment MATLAB needed after eve
 """
 function guiPlotWithSidePanel(parent; ratio::Tuple{<:Real,<:Real} = (3, 1))
     outer = guiGridLayout(parent)
-    # the Axis gets its own sub-layout, so a colour bar drawn "beside the plot"
-    # (PlotsMaps._maps_colorbar_beside: the next column of the Axis's own layout) lands next
-    # to it instead of on top of the side panel
-    ax = Axis(guiGridLayout(outer[1, 1])[1, 1])
+    # the Axis gets its own sub-layout, marked as a map key layout, so a colour bar drawn
+    # "beside the plot" (PlotsMaps._maps_colorbar_beside: the next column of the Axis's key
+    # layout) lands next to it instead of on top of the side panel, and no further nesting
+    # is added on the first draw
+    ax = Axis(_maps_key_layout!(guiGridLayout(outer[1, 1]))[1, 1])
     sideGL = guiGridLayout(outer[1, 2])
     colsize!(outer, 1, Relative(ratio[1] / sum(ratio)))
     colsize!(outer, 2, Relative(ratio[2] / sum(ratio)))
@@ -398,6 +439,22 @@ function GuiRangeField(loInit::AbstractString = "", hiInit::AbstractString = "")
     on(_ -> (rf.range[] = guiParseRange(rf.loText[], rf.hiText[])), loText)
     on(_ -> (rf.range[] = guiParseRange(rf.loText[], rf.hiText[])), hiText)
     return rf
+end
+
+"""
+    guiSetBoxText!(box::Textbox, s::AbstractString) -> Nothing
+
+Set a `Textbox`'s text from code -- what MATLAB's `field.Value = s` does. Sets
+`displayed_string` (what the box draws) and then `stored_string` (what listeners read), as
+Makie's own `unsafe_set!` does. Writing `box.stored_string[]` alone fires the listeners but
+leaves the drawn text as it was (blank, or the previous value), so the box showed nothing
+while the value behind it was set. `""` shows the placeholder. No validator check: every
+caller writes a number or a blank.
+"""
+function guiSetBoxText!(box, s::AbstractString)
+    box.displayed_string[] = String(s)
+    box.stored_string[] = String(s)
+    return nothing
 end
 
 """

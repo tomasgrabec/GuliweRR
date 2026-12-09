@@ -78,16 +78,30 @@ classdef CalcCommon
         %%%
         %%% outCell is seeded from inCell and then both read and written at the
         %%% loop index — a plain sliced variable, which is what `parfor` requires.
+        %%%
+        %%% Parallel items run deferred (OnceWarning): each starts from the client's
+        %%% warning state, and a "once per session" warning raised on a worker is
+        %%% issued once by the client after the loop, not once per pool worker.
             nItems  = numel(inCell);
             outCell = inCell;
             if useP
+                ws      = warning;
+                pending = cell(nItems, 1);
                 parfor iItem = 1:nItems
-                    outCell{iItem} = stepFcn(outCell{iItem}, iItem); %#ok<PFBNS>
-                    %%% PFBNS: stepFcn is a broadcast variable. Harmless --
-                    %%% ensureThreadPool guarantees a THREAD pool, whose workers share
-                    %%% this process's memory, so a broadcast handle (and anything it
-                    %%% captures) is not copied per worker.
+                    OnceWarning.beginDeferred(ws);
+                    try
+                        outCell{iItem} = stepFcn(outCell{iItem}, iItem); %#ok<PFBNS>
+                        %%% PFBNS: stepFcn is a broadcast variable. Harmless --
+                        %%% ensureThreadPool guarantees a THREAD pool, whose workers share
+                        %%% this process's memory, so a broadcast handle (and anything it
+                        %%% captures) is not copied per worker.
+                    catch err
+                        OnceWarning.endDeferred();
+                        rethrow(err);
+                    end
+                    pending{iItem} = OnceWarning.endDeferred();
                 end
+                OnceWarning.flush(pending);
             else
                 for iItem = 1:nItems
                     outCell{iItem} = stepFcn(outCell{iItem}, iItem);

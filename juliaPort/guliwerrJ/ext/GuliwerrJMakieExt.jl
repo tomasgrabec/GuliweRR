@@ -27,6 +27,7 @@ module GuliwerrJMakieExt
 using GuliwerrJ
 using Makie
 
+include("PlotsLabels.jl")
 include("GuiWidgets.jl")
 include("GuiStructureControl.jl")
 include("PlotsSurfaceCurve.jl")

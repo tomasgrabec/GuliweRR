@@ -427,7 +427,8 @@ function modeProfiles(ritz, vLong::Real)
         "Ritz eigenvectors are needed (compute before retentionLevel pruning)."))
     nKeep = findlast(<=(MODE_VEL_FACTOR * vLong), ritz.vels[1:ritz.nCompModes])
     nKeep === nothing && return ModeProfiles(ComplexF64[], Float64[], Float64[], zeros(0, 2), Float64[])
-    D = calcDisplacement(ritz, nKeep)                 # [nPts x nKeep x 3], surface = last row
+    # [nPts x nKeep x 3], surface = last row; a task-scratch array, read here and dropped
+    D = Solvers.Ritz._calcDisplacement_scratch(ritz, nKeep, :RitzScore_modeProfiles_D)
     return profilesFromDisplacement(ritz.structure, D)
 end
 
@@ -527,7 +528,8 @@ function slabResolution(mat::Material, vS::Real, thetaStar::Real, relDepth::Real
     return max(best - vS, 0.0)
 end
 
-const _BASIS_WARNED = Ref(false)
+# Atomic: threads of a sweep reach the check together; atomic_xchg! lets exactly one warn
+const _BASIS_WARNED = Threads.Atomic{Bool}(false)
 
 """
     checkBasisHS(calcParams) -> Bool
@@ -536,12 +538,11 @@ const _BASIS_WARNED = Ref(false)
 """
 function checkBasisHS(cp)
     ok = cp.legOrder >= HS_MIN_LEG_PER_DEPTH * cp.relDepth
-    if !ok && !_BASIS_WARNED[]
+    if !ok && !Threads.atomic_xchg!(_BASIS_WARNED, true)
         @warn "Ritz-only half-space classification: legOrder $(cp.legOrder) < " *
               "$HS_MIN_LEG_PER_DEPTH x relDepth ($(cp.relDepth)). The slab does not resolve the " *
               "band up to the longitudinal limit and the calibrated thresholds do not hold. " *
               "Use legOrder >= $(ceil(Int, HS_MIN_LEG_PER_DEPTH * cp.relDepth)). (Shown once per session.)"
-        _BASIS_WARNED[] = true
     end
     return ok
 end

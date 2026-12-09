@@ -15,10 +15,13 @@
 #   * a per-point kernel (`_green_point!`) on preallocated chunk buffers, no allocation in
 #     the velocity loop: Aberth roots warm-started from the previous point, null vectors by
 #     cross products, only the substrate waves that are actually used get a polarisation,
-#     B assembled in place, one partial-pivoting LU per point giving the inverse and an
-#     exact 1-norm rcond;
-#   * velocity chunks of `GREEN_CHUNK` points, each cold-started (companion-matrix roots at
-#     its first point), so the result is bitwise independent of the thread count;
+#     B assembled in place, one partial-pivoting LU per point solved for the three
+#     columns of inv(B) that G reads (calc.m's B \ eye(n, 3)) and an rcond estimate from the
+#     same factors (LAPACK zgecon's Hager-Higham estimator, MATLAB's rcond); the half-space
+#     3x3 keeps its full inverse and the exact rcond;
+#   * velocity chunks of `GREEN_CHUNK` points, each cold-started (Aberth from fixed start
+#     values at its first point, companion-matrix roots as fallback and for exactly isotropic
+#     layers), so the result is bitwise independent of the thread count;
 #   * THREADING POLICY: `calc` spreads the chunks over Julia's task scheduler
 #     (`threaded = true`, default). Julia's scheduler is composable, so a caller that
 #     already threads over directions (SpotGreen, sweeps) may keep the default -- nested
@@ -44,7 +47,7 @@ const DISP_FIELD_MAX_DEPTH = 2 * pi * 30
 """
 Velocity points per kernel chunk. Each chunk cold-starts its root iteration, so results do
 not depend on how chunks are distributed over threads; 64 keeps the cold-start share
-(one companion-matrix eigensolve per layer per chunk) small.
+(one longer Aberth run per layer per chunk) small.
 """
 const GREEN_CHUNK = 64
 
@@ -55,62 +58,70 @@ const GREEN_CHUNK = 64
 @inline _cabs1(z::Complex) = abs(real(z)) + abs(imag(z))
 
 """
-    _lu_inv!(X, A, ipiv, n) -> Bool
+    _lu_factor!(A, ipiv, dinv, n) -> Bool
 
-Overwrite `A[1:n, 1:n]` by its LU factors (partial pivoting on `|re| + |im|`, LAPACK's
-`izamax` rule) and write `inv(A)` into `X[1:n, 1:n]`. A zero pivot (exactly singular)
-gives an all-`Inf` `X`, MATLAB's `inv` behaviour, and returns `false`.
+Overwrite `A[1:n, 1:n]` by its LU factors, `P A = L U` (partial pivoting on `|re| + |im|`,
+LAPACK's `izamax` rule; unit `L` below the diagonal, `U` on and above), the row swaps in
+`ipiv` and the reciprocal pivots `dinv[k] = 1 / U[k, k]` (the substitutions multiply instead of
+dividing). Returns `false` at a zero pivot (exactly singular; `A` is then only partly factored).
 """
-function _lu_inv!(X::AbstractMatrix{ComplexF64}, A::AbstractMatrix{ComplexF64},
-                  ipiv::AbstractVector{Int}, n::Int)
-    @inbounds begin
-        for k in 1:n
-            p = k
-            amax = _cabs1(A[k, k])
-            for i in (k + 1):n
-                a = _cabs1(A[i, k])
-                if a > amax
-                    amax = a
-                    p = i
-                end
-            end
-            ipiv[k] = p
-            if iszero(A[p, k])
-                for j in 1:n, i in 1:n
-                    X[i, j] = ComplexF64(Inf)
-                end
-                return false
-            end
-            if p != k
-                for j in 1:n
-                    A[k, j], A[p, j] = A[p, j], A[k, j]
-                end
-            end
-            piv = inv(A[k, k])
-            for i in (k + 1):n
-                A[i, k] *= piv
-            end
-            for j in (k + 1):n
-                akj = A[k, j]
-                iszero(akj) && continue
-                for i in (k + 1):n
-                    A[i, j] -= A[i, k] * akj
-                end
+function _lu_factor!(A::AbstractMatrix{ComplexF64}, ipiv::AbstractVector{Int},
+                     dinv::AbstractVector{ComplexF64}, n::Int)
+    @inbounds for k in 1:n
+        p = k
+        amax = _cabs1(A[k, k])
+        for i in (k + 1):n
+            a = _cabs1(A[i, k])
+            if a > amax
+                amax = a
+                p = i
             end
         end
-        # X = P * I, then forward (unit L) and back (U) substitution, column by column
-        for j in 1:n, i in 1:n
+        ipiv[k] = p
+        iszero(A[p, k]) && return false
+        if p != k
+            for j in 1:n
+                A[k, j], A[p, j] = A[p, j], A[k, j]
+            end
+        end
+        piv = inv(A[k, k])
+        dinv[k] = piv
+        for i in (k + 1):n
+            A[i, k] *= piv
+        end
+        for j in (k + 1):n
+            akj = A[k, j]
+            iszero(akj) && continue
+            for i in (k + 1):n
+                A[i, j] -= A[i, k] * akj
+            end
+        end
+    end
+    return true
+end
+
+"""
+    _lu_solve_cols!(X, A, ipiv, dinv, n, m)
+
+`X[1:n, 1:m]` = the first `m` columns of `inv(B)` from [`_lu_factor!`](@ref)'s factors of `B`:
+`P e_j`, then forward (unit `L`) and back (`U`, reciprocal pivots) substitution per column.
+"""
+function _lu_solve_cols!(X::AbstractMatrix{ComplexF64}, A::AbstractMatrix{ComplexF64},
+                         ipiv::AbstractVector{Int}, dinv::AbstractVector{ComplexF64},
+                         n::Int, m::Int)
+    @inbounds begin
+        for j in 1:m, i in 1:n
             X[i, j] = i == j ? one(ComplexF64) : zero(ComplexF64)
         end
         for k in 1:n
             p = ipiv[k]
             if p != k
-                for j in 1:n
+                for j in 1:m
                     X[k, j], X[p, j] = X[p, j], X[k, j]
                 end
             end
         end
-        for j in 1:n
+        for j in 1:m
             for k in 1:n
                 xk = X[k, j]
                 iszero(xk) && continue
@@ -119,15 +130,184 @@ function _lu_inv!(X::AbstractMatrix{ComplexF64}, A::AbstractMatrix{ComplexF64},
                 end
             end
             for k in n:-1:1
-                X[k, j] /= A[k, k]
-                xk = X[k, j]
+                xk = X[k, j] * dinv[k]
+                X[k, j] = xk
                 for i in 1:(k - 1)
                     X[i, j] -= A[i, k] * xk
                 end
             end
         end
     end
+    return X
+end
+
+"""
+    _lu_inv!(X, A, ipiv, dinv, n) -> Bool
+
+Overwrite `A[1:n, 1:n]` by its LU factors and write `inv(A)` into `X[1:n, 1:n]` (the
+half-space 3x3 path, where the inverse is the three columns G needs). A zero pivot (exactly
+singular) gives an all-`Inf` `X`, MATLAB's `inv` behaviour, and returns `false`.
+"""
+function _lu_inv!(X::AbstractMatrix{ComplexF64}, A::AbstractMatrix{ComplexF64},
+                  ipiv::AbstractVector{Int}, dinv::AbstractVector{ComplexF64}, n::Int)
+    if !_lu_factor!(A, ipiv, dinv, n)
+        @inbounds for j in 1:n, i in 1:n
+            X[i, j] = ComplexF64(Inf)
+        end
+        return false
+    end
+    _lu_solve_cols!(X, A, ipiv, dinv, n, n)
     return true
+end
+
+"`x <- inv(B) x` from [`_lu_factor!`](@ref)'s factors (`P B = L U`)."
+function _lu_solve_vec!(x::AbstractVector{ComplexF64}, A::AbstractMatrix{ComplexF64},
+                        ipiv::AbstractVector{Int}, dinv::AbstractVector{ComplexF64}, n::Int)
+    @inbounds begin
+        for k in 1:n
+            p = ipiv[k]
+            p != k && ((x[k], x[p]) = (x[p], x[k]))
+        end
+        for k in 1:n
+            xk = x[k]
+            iszero(xk) && continue
+            for i in (k + 1):n
+                x[i] -= A[i, k] * xk
+            end
+        end
+        for k in n:-1:1
+            xk = x[k] * dinv[k]
+            x[k] = xk
+            for i in 1:(k - 1)
+                x[i] -= A[i, k] * xk
+            end
+        end
+    end
+    return x
+end
+
+"`x <- inv(B)^H x` from [`_lu_factor!`](@ref)'s factors: `B^H = U^H L^H P`."
+function _lu_solve_adj_vec!(x::AbstractVector{ComplexF64}, A::AbstractMatrix{ComplexF64},
+                            ipiv::AbstractVector{Int}, dinv::AbstractVector{ComplexF64}, n::Int)
+    @inbounds begin
+        for k in 1:n                               # U^H w = x (forward)
+            s = x[k]
+            for i in 1:(k - 1)
+                s -= conj(A[i, k]) * x[i]
+            end
+            x[k] = s * conj(dinv[k])
+        end
+        for k in n:-1:1                            # L^H z = w (backward, unit diagonal)
+            s = x[k]
+            for i in (k + 1):n
+                s -= conj(A[i, k]) * x[i]
+            end
+            x[k] = s
+        end
+        for k in n:-1:1                            # y = P^T z
+            p = ipiv[k]
+            p != k && ((x[k], x[p]) = (x[p], x[k]))
+        end
+    end
+    return x
+end
+
+"Sum of moduli (`dzsum1`)."
+function _sumabs(x::AbstractVector{ComplexF64}, n::Int)
+    s = 0.0
+    @inbounds for i in 1:n
+        s += abs(x[i])
+    end
+    return s
+end
+
+"First index of the largest modulus (`izmax1`)."
+function _imaxabs(x::AbstractVector{ComplexF64}, n::Int)
+    j = 1
+    m = -1.0
+    @inbounds for i in 1:n
+        a = abs(x[i])
+        if a > m
+            m = a
+            j = i
+        end
+    end
+    return j
+end
+
+"`x[i] <- x[i] / |x[i]|` (`1` where `|x[i]|` is below `floatmin`), as `zlacn2`."
+function _csign!(x::AbstractVector{ComplexF64}, n::Int)
+    @inbounds for i in 1:n
+        a = abs(x[i])
+        x[i] = a > floatmin(Float64) ? x[i] / a : one(ComplexF64)
+    end
+    return x
+end
+
+"""
+    _inv_norm1_est!(x, A, ipiv, dinv, n) -> Float64
+
+Estimate of `norm(inv(B), 1)` from [`_lu_factor!`](@ref)'s factors of `B` by Hager's method
+with Higham's refinements -- a line-by-line port of LAPACK `zlacn2` (at most 5 iterations plus
+the alternating-sign test vector), the estimator inside `zgecon` and hence MATLAB's `rcond`.
+Never larger than the true norm; uses only the `n`-vector `x` as scratch.
+"""
+function _inv_norm1_est!(x::AbstractVector{ComplexF64}, A::AbstractMatrix{ComplexF64},
+                         ipiv::AbstractVector{Int}, dinv::AbstractVector{ComplexF64}, n::Int)
+    @inbounds begin
+        for i in 1:n
+            x[i] = 1 / n
+        end
+        _lu_solve_vec!(x, A, ipiv, dinv, n)
+        n == 1 && return abs(x[1])
+        est = _sumabs(x, n)
+        _csign!(x, n)
+        _lu_solve_adj_vec!(x, A, ipiv, dinv, n)
+        j = _imaxabs(x, n)
+        iter = 2
+        while true
+            for i in 1:n
+                x[i] = zero(ComplexF64)
+            end
+            x[j] = one(ComplexF64)
+            _lu_solve_vec!(x, A, ipiv, dinv, n)
+            estold = est
+            est = _sumabs(x, n)
+            est <= estold && break
+            _csign!(x, n)
+            _lu_solve_adj_vec!(x, A, ipiv, dinv, n)
+            jlast = j
+            j = _imaxabs(x, n)
+            (abs(x[jlast]) != abs(x[j]) && iter < 5) || break
+            iter += 1
+        end
+        altsgn = 1.0                               # zlacn2's final test vector
+        for i in 1:n
+            x[i] = altsgn * (1 + (i - 1) / (n - 1))
+            altsgn = -altsgn
+        end
+        _lu_solve_vec!(x, A, ipiv, dinv, n)
+        temp = 2 * _sumabs(x, n) / (3 * n)
+        return max(est, temp)
+    end
+end
+
+"""
+    _rcond_est!(x, B, A, ipiv, dinv, n) -> Float64
+
+Reciprocal 1-norm condition number of `B` as LAPACK `zgecon` (MATLAB's `rcond`) gives it:
+`1 / (norm(B, 1) * est)`, `est` from [`_inv_norm1_est!`](@ref) on `B`'s LU factors in `A`.
+The estimate of `norm(inv(B), 1)` is never too large, so this is `>=` the exact value (equal
+on most matrices). A non-finite `B` or estimate, or a zero norm, gives `0` -- `calc.m`'s
+`if isnan(rc), rc = 0`.
+"""
+function _rcond_est!(x::AbstractVector{ComplexF64}, B::AbstractMatrix, A::AbstractMatrix{ComplexF64},
+                     ipiv::AbstractVector{Int}, dinv::AbstractVector{ComplexF64}, n::Int)
+    a = _norm1(B, n)
+    (isfinite(a) && a > 0) || return 0.0
+    e = _inv_norm1_est!(x, A, ipiv, dinv, n)
+    (isfinite(e) && e > 0) || return 0.0
+    return inv(a * e)
 end
 
 "1-norm (max absolute column sum) of `A[1:n, 1:n]`."
@@ -146,10 +326,11 @@ end
 """
     _rcond_from_inv(B, X, n) -> Float64
 
-`1 / (norm(B, 1) * norm(inv(B), 1))`, the exact reciprocal 1-norm condition number.
-MATLAB's `rcond` is LAPACK's `zgecon` *estimate* of the same quantity (equal on small
-well-behaved matrices; the estimate can only be larger). A non-finite B or inverse gives
-`0` -- `calc.m`'s `if isnan(rc), rc = 0`.
+`1 / (norm(B, 1) * norm(inv(B), 1))`, the exact reciprocal 1-norm condition number -- the
+half-space 3x3 path, which has the whole inverse anyway. MATLAB's `rcond` is LAPACK's
+`zgecon` *estimate* of the same quantity (equal on small well-behaved matrices; the estimate
+can only be larger); the layered path uses that estimate ([`_rcond_est!`](@ref)). A
+non-finite B or inverse gives `0` -- `calc.m`'s `if isnan(rc), rc = 0`.
 """
 function _rcond_from_inv(B::AbstractMatrix, X::AbstractMatrix, n::Int)
     a = _norm1(B, n)
@@ -316,15 +497,23 @@ struct _GreenCtx
     omega0::Float64
     cumDepthFromBelow::Vector{Float64}  # nFilm entries (empty for a half-space)
     rcondWarnThresh::Float64
+    repairPol::Bool                     # eta < REPAIR_ETA_THRESH: check B's polarisations
 end
 
-"Per-task scratch of the kernel."
+"""
+Per-task scratch of the kernel. `X`/`Xeq` hold only columns 1:3 of `inv(B)` (all that G and the
+partial-wave amplitudes read; the half-space 3x3 inverse fits too); `dinv` the reciprocal
+pivots, `xe` the rcond estimator's vector.
+"""
 struct _GreenBuf
     lb::Vector{LayerPointBuffers}
     B::Matrix{ComplexF64}
     A::Matrix{ComplexF64}
     X::Matrix{ComplexF64}
+    Xeq::Matrix{ComplexF64}
     ipiv::Vector{Int}
+    dinv::Vector{ComplexF64}
+    xe::Vector{ComplexF64}
     r::Vector{Float64}
     c::Vector{Float64}
     phase::Vector{ComplexF64}
@@ -334,7 +523,8 @@ function _GreenBuf(nLay::Int)
     nW = 6 * (nLay - 1) + 3
     return _GreenBuf([LayerPointBuffers() for _ in 1:nLay],
                      zeros(ComplexF64, nW, nW), zeros(ComplexF64, nW, nW),
-                     zeros(ComplexF64, nW, nW), zeros(Int, nW), ones(nW), ones(nW),
+                     zeros(ComplexF64, nW, 3), zeros(ComplexF64, nW, 3), zeros(Int, nW),
+                     zeros(ComplexF64, nW), zeros(ComplexF64, nW), ones(nW), ones(nW),
                      zeros(ComplexF64, 6), zeros(ComplexF64, 3, 3))
 end
 
@@ -362,6 +552,50 @@ end
 
 "`need` predicate for the substrate: only the depth-decaying waves get a polarisation."
 _need_adm(k3, n) = imag(k3[n]) > 0
+
+"""
+    _repair_parallel_polarisations!(U, L, k3, cols, wr, sameSide) -> Bool
+
+Make the polarisations of the waves `cols` that enter the boundary-condition matrix B
+pairwise non-parallel. For each pair `n < m` (both in `cols`; with `sameSide`, only waves
+with the same sign of `imag(k3)`) whose unit polarisations satisfy
+`|<U_n, U_m>| > 1 - 1e-6`, and whose `Gamma(k3_m) - wr*I` is numerically rank 1
+(`sigma_2 < 1e-6 sigma_1`, a 2-D near-null space), `U_m` is replaced by the unit vector of
+that near-null space orthogonal to `U_n`. Returns whether anything was changed. `calc.m`
+`repairParallelPolarisations`.
+
+Why: at a shear degeneracy on the propagation direction (both shear waves at k3 -> 0, e.g.
+Cu(001) along [100] at v = sqrt(c44/rho)) with a tiny eta, the sextic has a 4-fold root
+that floating-point root finding resolves only to ~eps^(1/4). Whether the degeneracy
+scan pairs those roots, and how, then depends on rounding (Julia x86: gap 1.30e-4 >
+ZERO_TOLERANCE, no pair; MATLAB roots(): overlapping and cross-side pairs). Unpaired, the
+rank-1 fallback of `_null_vector` gives the cluster's waves the same vector; B is singular
+and G NaN. Physically the two waves span the 2-D eigenspace, so the orthogonal choice is
+the right one. Films: an up- and a down-going wave may legitimately share a polarisation
+(e.g. SH), hence `sameSide`. Never taken at ordinary eta (B is then far from singular).
+"""
+function _repair_parallel_polarisations!(U::AbstractMatrix{ComplexF64}, L::GreenLayer,
+                                         k3::AbstractVector{ComplexF64}, cols, wr::ComplexF64,
+                                         sameSide::Bool)
+    changed = false
+    nc = length(cols)
+    @inbounds for a in 1:(nc - 1), b in (a + 1):nc
+        n = cols[a]; m = cols[b]
+        sameSide && ((imag(k3[n]) > 0) != (imag(k3[m]) > 0)) && continue
+        d = conj(U[1, n]) * U[1, m] + conj(U[2, n]) * U[2, m] + conj(U[3, n]) * U[3, m]
+        abs(d) > 1 - 1e-6 || continue
+        F = svd(_gamma_matrix(L, k3[m]) - wr * I)
+        F.S[2] < 1e-6 * F.S[1] || continue
+        v2 = F.V[:, 2]; v3 = F.V[:, 3]
+        un = U[:, n]
+        u = dot(un, v3) .* v2 .- dot(un, v2) .* v3     # <un, u> = 0 (dot conjugates un)
+        nu = norm(u)
+        nu > 1e-3 || continue
+        U[:, m] .= u ./ nu
+        changed = true
+    end
+    return changed
+end
 
 """
     _green_point!(buf, ctx, iv, warm, full) -> (rc, usedFallback)
@@ -393,6 +627,16 @@ function _green_point!(buf::_GreenBuf, ctx::_GreenCtx, iv::Int, warm::Bool, full
         bs.ident[1] != 0 && _degenerate_polarisations!(bs.U, layers[nLay], bs.k3, bs.ident, omegaD)
     end
     inds, usedFallback = substrate_wave_indices(bs.k3)
+    # B's columns must be independent: repair a parallel pair at a missed shear degeneracy
+    # (only possible at tiny eta, REPAIR_ETA_THRESH)
+    if ctx.repairPol
+        _repair_parallel_polarisations!(bs.U, layers[nLay], bs.k3, inds,
+                                        layers[nLay].rho * omegaD^2, false)
+        for iLay in 1:nFilm
+            _repair_parallel_polarisations!(buf.lb[iLay].U, layers[iLay], buf.lb[iLay].k3, 1:6,
+                                            layers[iLay].rho * omegaD^2, true)
+        end
+    end
 
     B, A, X = buf.B, buf.A, buf.X
     G = buf.G
@@ -406,7 +650,7 @@ function _green_point!(buf::_GreenBuf, ctx::_GreenCtx, iv::Int, warm::Bool, full
             B[1, m] = t1; B[2, m] = t2; B[3, m] = t3
         end
         copyto!(A, B)
-        _lu_inv!(X, A, buf.ipiv, 3)
+        _lu_inv!(X, A, buf.ipiv, buf.dinv, 3)
         rc = _rcond_from_inv(B, X, 3)
         @inbounds for J in 1:3, I in 1:3
             s = zero(ComplexF64)
@@ -472,9 +716,17 @@ function _green_point!(buf::_GreenBuf, ctx::_GreenCtx, iv::Int, warm::Bool, full
         end
     end
 
+    # calc.m: invB = B \ eye(n, 3) (only columns 1:3 are ever read) and rc = rcond(B), the
+    # zgecon estimate from the same LU
     copyto!(A, B)
-    _lu_inv!(X, A, buf.ipiv, nW)
-    rc = _rcond_from_inv(B, X, nW)
+    ipiv, dinv, xe = buf.ipiv, buf.dinv, buf.xe
+    if _lu_factor!(A, ipiv, dinv, nW)
+        _lu_solve_cols!(X, A, ipiv, dinv, nW, 3)
+        rc = _rcond_est!(xe, B, A, ipiv, dinv, nW)
+    else                         # exactly singular: MATLAB's Inf, counted as singular
+        fill!(X, ComplexF64(Inf))
+        rc = 0.0
+    end
     # EQUILIBRATION (calc.m): a thick film spreads B's column norms over many
     # orders of magnitude; scaling (exact algebra) fixes the reported conditioning. Gated
     # on the rcond check, skipped for a non-finite B (data lost at source).
@@ -486,12 +738,13 @@ function _green_point!(buf::_GreenBuf, ctx::_GreenCtx, iv::Int, warm::Bool, full
         end
         Beq = buf.B              # B no longer needed: reuse it for the scaled matrix
         copyto!(Beq, A)
-        Xeq = similar(X)         # rare branch: allocation is fine here
-        _lu_inv!(Xeq, A, buf.ipiv, nW)
-        rcEq = _rcond_from_inv(Beq, Xeq, nW)
+        Xeq = buf.Xeq
+        rcEq = _lu_factor!(A, ipiv, dinv, nW) ? _rcond_est!(xe, Beq, A, ipiv, dinv, nW) : 0.0
         if rcEq > rc
             rc = rcEq
-            @inbounds for j in 1:nW, i in 1:nW
+            _lu_solve_cols!(Xeq, A, ipiv, dinv, nW, 3)
+            # columns 1:3 of inv(B) = C inv(Beq) R
+            @inbounds for j in 1:3, i in 1:nW
                 X[i, j] = c[i] * Xeq[i, j] * r[j]
             end
         end
@@ -597,25 +850,50 @@ function _green_chunk!(store::S, ctx::_GreenCtx, ivs::UnitRange{Int}, full) wher
 end
 
 """
-    _green_run!(store, structure, angle, vel; eta, scanMode, omega0, threaded, full)
-        -> nothing
+    GreenSetup
 
-Validate, set up the layers and the damped axis, run all chunks (threaded or not), and
-issue `calc.m`'s two consolidated warnings.
+The velocity-independent part of a Green solve for one `(structure, angle)` and one set of
+options (`eta`, `scanMode`, `omega0`), built by [`green_setup`](@ref): the per-layer kernel
+data ([`green_layers`](@ref): rotated tensors, sextic coefficient tables, Christoffel and
+traction blocks) and the film depths. Read-only after construction, so one setup may serve
+any number of calls, also from several tasks at once.
 """
-function _green_run!(store::S, structure::Structure, angle::Real, vel::Vector{Float64};
-                     eta::Real, scanMode::Symbol, omega0, threaded::Bool,
-                     full = nothing) where {S}
+struct GreenSetup
+    layers::Vector{GreenLayer}          # internal order: 1 = surface ... nLay = substrate
+    cumDepthFromBelow::Vector{Float64}  # nFilm entries (empty for a half-space)
+    eta::Float64
+    scanMode::Symbol
+    omega0::Union{Nothing,Float64}      # nothing: maximum of each call's velocity axis
+end
+
+"""
+    green_setup(structure, angle; eta = LIMITING_ABSORPTION_ETA, scanMode = :isoWavevec,
+                omega0 = nothing) -> GreenSetup
+
+Build the per-`(structure, angle)` part of a Green solve once, for many calls of
+[`green_component`](@ref)`(gs, velRange, I, J)` / [`green_gfull`](@ref)`(gs, velRange)`
+(e.g. a peak refinement that evaluates one velocity at a time). Each such call gives the
+bitwise same numbers as the call with `(structure, angle, velRange; eta, scanMode, omega0)`;
+only the layer setup (rotation, sextic tables) is not repeated. The options are validated
+here and fixed for the setup. With `omega0 = nothing` and `scanMode = :isoFreq`, each call
+takes `omega0 = maximum(velRange)` of its own axis, as the direct calls do.
+"""
+function green_setup(structure::Structure, angle::Real;
+                     eta::Real = LIMITING_ABSORPTION_ETA, scanMode::Symbol = :isoWavevec,
+                     omega0::Union{Real,Nothing} = nothing)
     isfinite(angle) || throw(ArgumentError("GreenSolver.calc: angle must be finite"))
     scanMode in (:isoWavevec, :isoFreq) || throw(ArgumentError(
         "GreenSolver:calc:badScanMode -- scanMode must be :isoWavevec or :isoFreq; got :$scanMode"))
     (isfinite(eta) && eta > 0) || throw(ArgumentError(
         "GreenSolver.calc: eta must be finite and positive; got $eta"))
-    isempty(vel) && throw(ArgumentError("GreenSolver.calc: velRange must be non-empty"))
-    (all(isfinite, vel) && all(>(0), vel)) || throw(ArgumentError(
-        "GreenSolver.calc: velRange must be finite and positive"))
-    om0 = omega0 === nothing ? maximum(vel) : Float64(omega0)
-    (isfinite(om0) && om0 > 0) || throw(ArgumentError("GreenSolver.calc: omega0 must be finite and positive"))
+    eta < TINY_ETA_WARN_THRESH && @warn string("GreenSolver:calc:tinyEta -- eta = ",
+        round(eta; sigdigits = 3), " < $TINY_ETA_WARN_THRESH: at a degenerate shear bulk velocity along the ",
+        "surface (e.g. cubic [100] at sqrt(c44/rho)) the small k3 roots are rounding noise; G ",
+        "within ~1e-8 relative of it may be off by ~1e-4 relative, or NaN. See ",
+        "docs/reference/architecture/green.md, \"Conditioning\". Shown once per session.") maxlog = 1
+    om0 = omega0 === nothing ? nothing : Float64(omega0)
+    om0 === nothing || (isfinite(om0) && om0 > 0) || throw(ArgumentError(
+        "GreenSolver.calc: omega0 must be finite and positive"))
     nLay = nlay(structure)
     nLay >= 1 || throw(ArgumentError(
         "GreenSolver:calc:emptyStructure -- Structure must contain at least one layer (substrate)."))
@@ -627,9 +905,39 @@ function _green_run!(store::S, structure::Structure, angle::Real, vel::Vector{Fl
         h = [2 * pi * structure.calcParams[nLay - iLay + 1].relDepth for iLay in 1:nFilm]
         cum = sum(h) .- vcat(0.0, cumsum(h[1:(end - 1)]))
     end
+    return GreenSetup(layers, cum, Float64(eta), scanMode, om0)
+end
+
+"""
+    _green_run!(store, structure, angle, vel; eta, scanMode, omega0, threaded, full)
+        -> _GreenCtx
+
+[`green_setup`](@ref), then [`_green_exec!`](@ref).
+"""
+function _green_run!(store::S, structure::Structure, angle::Real, vel::Vector{Float64};
+                     eta::Real, scanMode::Symbol, omega0, threaded::Bool,
+                     full = nothing) where {S}
+    gs = green_setup(structure, angle; eta = eta, scanMode = scanMode, omega0 = omega0)
+    return _green_exec!(store, gs, vel; threaded = threaded, full = full)
+end
+
+"""
+    _green_exec!(store, gs, vel; threaded, full) -> _GreenCtx
+
+Validate the velocity axis, build the damped axis, run all chunks (threaded or not) against
+the setup `gs`, and issue `calc.m`'s two consolidated warnings.
+"""
+function _green_exec!(store::S, gs::GreenSetup, vel::Vector{Float64};
+                      threaded::Bool, full = nothing) where {S}
+    isempty(vel) && throw(ArgumentError("GreenSolver.calc: velRange must be non-empty"))
+    (all(isfinite, vel) && all(>(0), vel)) || throw(ArgumentError(
+        "GreenSolver.calc: velRange must be finite and positive"))
+    om0 = gs.omega0 === nothing ? maximum(vel) : gs.omega0
+    nFilm = length(gs.layers) - 1
+    eta = gs.eta
     wAllD, velRangeD = _damped_axis(vel, eta)
-    ctx = _GreenCtx(layers, vel, wAllD, velRangeD, scanMode === :isoFreq, om0, cum,
-                    (3 + 6 * nFilm) * eps(Float64))
+    ctx = _GreenCtx(gs.layers, vel, wAllD, velRangeD, gs.scanMode === :isoFreq, om0,
+                    gs.cumDepthFromBelow, (3 + 6 * nFilm) * eps(Float64), eta < REPAIR_ETA_THRESH)
 
     nVel = length(vel)
     chunks = [i:min(i + GREEN_CHUNK - 1, nVel) for i in 1:GREEN_CHUNK:nVel]
@@ -830,6 +1138,27 @@ function green_component(structure::Structure, angle::Real,
 end
 
 """
+    green_component(gs::GreenSetup, velRange, I = 1, J = 3; side = :eff, threaded = true)
+        -> Vector{ComplexF64}
+
+The same against a prebuilt [`green_setup`](@ref) (whose `eta`, `scanMode` and `omega0`
+apply): bitwise identical to `green_component(structure, angle, velRange, I, J; side, eta,
+scanMode, omega0)` with the setup's arguments, without rebuilding the layer setup.
+"""
+function green_component(gs::GreenSetup, velRange::Union{Real,AbstractVector{<:Real}},
+                         I::Integer = 1, J::Integer = 3; side::Symbol = :eff,
+                         threaded::Bool = true)
+    (1 <= I <= 3 && 1 <= J <= 3) || throw(ArgumentError(
+        "green_component: I and J must be in 1:3; got ($I, $J)"))
+    side in (:plus, :minus, :eff) || throw(ArgumentError(
+        "green_component: side must be :plus, :minus or :eff; got :$side"))
+    vel = _vel_vector(velRange)
+    out = fill(ComplexF64(NaN), length(vel))
+    _green_exec!(_StoreComponent(out, Int(I), Int(J), side), gs, vel; threaded = threaded)
+    return out
+end
+
+"""
     green_gfull(structure, angle, velRange; eta, scanMode, omega0, threaded)
         -> Array{ComplexF64,3}                                     # 3 x 3 x nVel
 
@@ -847,5 +1176,15 @@ function green_gfull(structure::Structure, angle::Real,
     return GFull
 end
 
+"`green_gfull` against a prebuilt [`green_setup`](@ref); bitwise identical to the direct call."
+function green_gfull(gs::GreenSetup, velRange::Union{Real,AbstractVector{<:Real}};
+                     threaded::Bool = true)
+    vel = _vel_vector(velRange)
+    GFull = fill(ComplexF64(NaN), 3, 3, length(vel))
+    _green_exec!(_StoreFull(GFull), gs, vel; threaded = threaded)
+    return GFull
+end
+
 export calc_traction_cols, calc_gfull_from_partial_waves, build_bc_matrix,
-       green_component, green_gfull, DISP_FIELD_NDEPTH, DISP_FIELD_MAX_DEPTH, GREEN_CHUNK
+       green_component, green_gfull, GreenSetup, green_setup,
+       DISP_FIELD_NDEPTH, DISP_FIELD_MAX_DEPTH, GREEN_CHUNK

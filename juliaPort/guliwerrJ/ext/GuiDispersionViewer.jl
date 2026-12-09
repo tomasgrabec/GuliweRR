@@ -201,11 +201,12 @@
 #      ARE still refreshed every redraw (see below) -- only the descriptive label text is static.
 #   5. NUMERIC RANGE-FIELD DEFAULTS ARE STILL RE-DERIVED EVERY REDRAW, faithfully porting
 #      MATLAB's own `xMinField.Value = num2str(xl(1))` etc. -- done here by writing the freshly
-#      computed `(min,max)` of `xAllCache`/`yAllCache` directly into the MOUNTED `Textbox`'s own
-#      `.stored_string[]` (not `GuiRangeField.loText[]`/`hiText[]` directly), the
+#      computed `(min,max)` of `xAllCache`/`yAllCache` directly into the MOUNTED `Textbox`
+#      with `guiSetBoxText!` (not `GuiRangeField.loText[]`/`hiText[]` directly), the
 #      technique `GuiSingleAngleViewer.jl`'s isoFreq variant uses for its
 #      analogous "re-default the Value range on every scale-mode switch" case
-#      (`yLoBox.stored_string[] = "-5"`) -- this both updates the VISIBLE field text and cascades
+#      (`guiSetBoxText!(yLoBox, "-5")`; writing `.stored_string[]` alone left the drawn text
+#      stale) -- this both updates the VISIBLE field text and cascades
 #      through the SAME already-wired `Textbox.stored_string -> GuiRangeField.loText/hiText ->
 #      .range -> guiBindRangeToAxis!'s xlims!/ylims!` listener chain bound once at construction,
 #      with no extra manual `xlims!`/`ylims!` call needed in the redraw body itself.
@@ -305,11 +306,11 @@ end
 """
     _dvItemStrs(xs) -> Vector{String}
 
-`"%.4g"`-equivalent labels for the wavelength/wavevector dropdown (MATLAB's
-`sprintf('%.4g', w)`) -- display text only, the real selection is by `i_selected` index, same
+Readable labels ([`guiFormatNumber`](@ref), MATLAB's `GuiCommon.formatNumber`) for the
+wavelength/wavevector dropdown -- display text only, the real selection is by `i_selected` index, same
 convention `GuiModalShapeViewer.jl`'s own `_msvAngleItems` already established.
 """
-_dvItemStrs(xs::AbstractVector{<:Real}) = [string(round(x; sigdigits = 4)) for x in xs]
+_dvItemStrs(xs::AbstractVector{<:Real}) = [guiFormatNumber(x) for x in xs]
 
 """
     _dvColLimit(dispField) -> Float64
@@ -351,7 +352,7 @@ redraw ([`_dvRedrawShapeGrid!`](@ref)); only `cbarGL` is cleared+rebuilt each ti
 function _dvBuildShapeAxes!(gl::GridLayout)
     axes_ = Vector{Axis}(undef, 3)
     for i in 1:3
-        ax = Axis(gl[1, i]; title = _DV_DIR_NAMES[i])
+        ax = Axis(gl[1, i]; title = _texlabel(_DV_DIR_NAMES[i]))
         hidedecorations!(ax)
         hidespines!(ax)
         axes_[i] = ax
@@ -704,10 +705,10 @@ function GuliwerrJ.dispersionViewer(sweepResult::CalcWavevecAngSweep2Layered, an
             if curveType !== drawnCurveType[]
                 xLoBox2, xHiBox2 = state.xRangeBoxes
                 yLoBox2, yHiBox2 = state.yRangeBoxes
-                xLoBox2.stored_string[] = string(minimum(xAll))
-                xHiBox2.stored_string[] = string(maximum(xAll))
-                yLoBox2.stored_string[] = string(minimum(yAll))
-                yHiBox2.stored_string[] = string(maximum(yAll))
+                guiSetBoxText!(xLoBox2, string(minimum(xAll)))
+                guiSetBoxText!(xHiBox2, string(maximum(xAll)))
+                guiSetBoxText!(yLoBox2, string(minimum(yAll)))
+                guiSetBoxText!(yHiBox2, string(maximum(yAll)))
                 drawnCurveType[] = curveType
             else   # display toggle only -- keep the set range
                 r = state.xRangeField.range[]; r === nothing || xlims!(ax, r)
@@ -740,7 +741,7 @@ function GuliwerrJ.dispersionViewer(sweepResult::CalcWavevecAngSweep2Layered, an
             typeStr = string(guiSignificantModeType(
                 state.result.sweeps[iw].significantModesMap[state.angleIdx], modeNo))
             state.infoLabel.text[] = join([
-                "wavelength = $(round(wav; sigdigits = 4))",
+                "wavelength = $(guiFormatNumber(wav))",
                 "branch # = $ib (mode $modeNo)",
                 "velocity = $(round(vel, digits = 4)) km/s",
                 "type = $typeStr"], "\n")
@@ -757,7 +758,7 @@ function GuliwerrJ.dispersionViewer(sweepResult::CalcWavevecAngSweep2Layered, an
         state.updatingWidgets[] = true
         try
             state.wavMenu.i_selected[] = state.currentWavNo
-            state.branchBox.stored_string[] = string(state.currentBranchIdx)
+            guiSetBoxText!(state.branchBox, string(state.currentBranchIdx))
         finally
             state.updatingWidgets[] = false
         end
@@ -926,10 +927,10 @@ function GuliwerrJ.dispersionViewer(sweepResult::CalcWavevecAngSweep2Plate, angl
             if curveType !== drawnCurveType[]
                 xLoBox2, xHiBox2 = state.xRangeBoxes
                 yLoBox2, yHiBox2 = state.yRangeBoxes
-                xLoBox2.stored_string[] = string(minimum(xAll))
-                xHiBox2.stored_string[] = string(maximum(xAll))
-                yLoBox2.stored_string[] = string(minimum(yAll))
-                yHiBox2.stored_string[] = string(maximum(yAll))
+                guiSetBoxText!(xLoBox2, string(minimum(xAll)))
+                guiSetBoxText!(xHiBox2, string(maximum(xAll)))
+                guiSetBoxText!(yLoBox2, string(minimum(yAll)))
+                guiSetBoxText!(yHiBox2, string(maximum(yAll)))
                 drawnCurveType[] = curveType
             else   # display toggle only -- keep the set range
                 r = state.xRangeField.range[]; r === nothing || xlims!(ax, r)
@@ -963,7 +964,7 @@ function GuliwerrJ.dispersionViewer(sweepResult::CalcWavevecAngSweep2Plate, angl
 
             typeStr = guiPlateModeTypeText(ritz, modeNo)
             state.infoLabel.text[] = join([
-                "wavevector = $(round(wavVec; sigdigits = 4))",
+                "wavevector = $(guiFormatNumber(wavVec))",
                 "branch # = $ib (mode $modeNo)",
                 "velocity = $(round(vel, digits = 4)) km/s",
                 "type = $typeStr"], "\n")
@@ -980,7 +981,7 @@ function GuliwerrJ.dispersionViewer(sweepResult::CalcWavevecAngSweep2Plate, angl
         state.updatingWidgets[] = true
         try
             state.wavMenu.i_selected[] = state.currentWavNo
-            state.branchBox.stored_string[] = string(state.currentBranchIdx)
+            guiSetBoxText!(state.branchBox, string(state.currentBranchIdx))
         finally
             state.updatingWidgets[] = false
         end

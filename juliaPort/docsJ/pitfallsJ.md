@@ -53,6 +53,8 @@ materials or directions) has three further traps, none of which raises an error:
   slower with 8 BLAS threads than with 1). Wrap the loop in `with_blas_threads(1) do ... end`
   and each task's body in `with_task_blas_single(() -> ...)`; on macOS the second is needed because
   Apple Accelerate's thread switch acts per OS thread and ignores `BLAS.set_num_threads`.
+  MKL's LAPACK ignores it too (GuliwerrJ pins MKL directly); AOCL needs an environment
+  variable (jNUM6).
   `forEachElement`/`forEachElementPooled` do both for you; `largeCalculationsJ.md` §5 shows
   the pattern.
 - **`ProbeKernel` with a weight function of your own.** From 4096 quadrature nodes, `sample`
@@ -124,6 +126,66 @@ a specific count): `julia --project=... -t auto`. A session started without it g
 then simply runs serially — correct results, no error, just slower, which is a much easier bug
 to miss than a crash. Check `Threads.nthreads() > 1` once per session if a sweep feels
 unexpectedly slow.
+
+### jNUM6 ⚪ `BLAS.set_num_threads(1)` does not reach MKL's LAPACK or AOCL — GuliwerrJ pins MKL itself; AOCL needs an environment variable
+
+GuliwerrJ pins BLAS to one thread inside its threaded sweeps (`with_blas_threads`, jNUM1)
+through `BLAS.set_num_threads`. Julia passes that call to MKL's BLAS part only, and not to AOCL
+at all. The rest of the library (for MKL, LAPACK: the eigensolvers, where most of the time goes)
+keeps a thread pool at the core count, so every Julia thread or worker process starts a full pool
+of its own. Measured on a 16-core Ryzen: 16 MKL workers held 391
+threads against 151 with OpenBLAS, and ran at 0.25–0.45× of OpenBLAS's speed. Results stay
+correct; only the speed suffers.
+
+- **MKL:** GuliwerrJ sets MKL's own count for all of MKL as well (inside `with_blas_threads`), and
+  pins MKL to one thread in worker processes when it switches to MKL (a worker started with
+  `addprocs(...; enable_threaded_blas = true)` keeps MKL's default, as it keeps OpenBLAS's). Nothing to do, whether
+  GuliwerrJ loaded MKL (Intel, MKL.jl installed) or you did with `using MKL`. If the pin fails,
+  `with_blas_threads(1)` warns once; then set `MKL_NUM_THREADS=1` before Julia starts (and in
+  `addprocs(...; env = ["MKL_NUM_THREADS" => "1"])`). An `MKL_NUM_THREADS` you set always wins.
+  Exception: MKL.jl loaded *after* `using GuliwerrJ` in a worker is not pinned at load; GuliwerrJ's
+  own sweeps still pin it while they run.
+- **AOCL, BLIS:** set `OMP_NUM_THREADS=1` and `BLIS_NUM_THREADS=1` before Julia starts, in the
+  shell or in `addprocs(...; env = ...)` for workers. Without them, `with_blas_threads(1)` warns once.
+
+With one thread per worker, MKL ran at 0.93–1.05× of OpenBLAS in parallel on that AMD machine
+and 1.05–1.22× on a 44-core Intel Xeon. The default OpenBLAS, and Accelerate on macOS, need
+nothing.
+
+### jNUM7 ⚪ Julia 1.13.0–1.13.3 ship an OpenBLAS that stops threads scaling at ~8 — use 1.13.4 or newer
+
+The OpenBLAS bundled with Julia up to 1.13.3 (OpenBLAS_jll 0.3.30+0) takes one process-wide lock
+in its memory allocator on every call, so Julia threads queue behind each other from ~8 threads
+on. Julia 1.13.4 ships the fix (0.3.30+1). Measured on a 44-core
+Linux machine, 44 threads ran `ritzSensitivities` at 365 → 1498 directions/s and an inversion
+at 0.30 → 1.06 items/s; on an M4 Pro (12 threads, OpenBLAS opt-out) 756 → 1867 directions/s.
+Worker processes are not affected (each has its own allocator), nor are Apple Accelerate (the
+macOS default) and MKL. Results are the same either way; only the speed suffers.
+
+`using GuliwerrJ` warns once when the active BLAS is OpenBLAS older than 0.3.30+1 (it checks the
+jll's version, not Julia's). Fix: `juliaup add 1.13.4` (or newer) and run with it, or use worker
+processes (`largeCalculationsJ.md`). On an Intel CPU with MKL.jl installed, GuliwerrJ loads MKL
+before the check, so it does not warn. If you load MKL.jl yourself *after* `using GuliwerrJ`
+(AMD, or with `GULIWERRJ_BLAS=openblas`), the warning has already been printed and can be ignored.
+
+### jNUM8 ⚪ Other BLAS libraries on x86 — what was measured, and what to leave alone
+
+Measured in November 2026 on a 44-core Intel Xeon (Linux) and a 16-core AMD Ryzen
+9950X3D (Windows 11 and WSL2). Results stay correct in every case below; only the speed differs.
+
+- **MKL:** on Intel a few per cent to about a third faster than OpenBLAS, depending on the
+  workload and machine (on the Xeon 1.12–1.38× on one core, 1.01–1.23× in parallel);
+  GuliwerrJ uses it by itself when MKL.jl is installed (`quickStartJ.md`). On AMD it runs a generic
+  code path, 0.7–1.06× of OpenBLAS, so GuliwerrJ does not use it there.
+- **AOCL** (AMD's library, AOCL.jl): no Windows build. Under WSL2/Linux on the Ryzen 0.75–1.10× of
+  OpenBLAS (inversion 0.75–0.81×): no gain overall.
+- **BLIS** (BLISBLAS.jl): its LAPACK part fails on Windows; on Linux (Xeon) more BLAS threads made
+  single solves slower (down to 0.39×). Do not use it with GuliwerrJ.
+- **OpenBLAS kernel choice** (`OPENBLAS_CORETYPE`): forcing another kernel family gave nothing on the Ryzen.
+- **Windows, one large solve at a time:** with OpenBLAS on Windows, a single Ritz solve on 16 BLAS
+  threads ran at 0.71–0.93× of one BLAS thread on the Ryzen (under WSL2 and on Linux, threads helped).
+  If you run large single solves one after another on Windows, wrap them in `with_blas_threads(1)`.
+  Sweeps and batches already run with one BLAS thread per task or worker.
 
 ## Other specifics: calling conventions and setup
 

@@ -40,7 +40,7 @@ See [`docs/quickStart.md`](docs/quickStart.md): a minimal SAW-velocity calculati
 
 ## Julia version
 
-The same calculations are also available as a Julia package, `GuliwerrJ`, in [`juliaPort/`](juliaPort/). It is released together with the MATLAB version, one to one, and gives the same results within numerical tolerance (checked against MATLAB reference values). MATLAB is the user-facing reference version: MATLAB is more widely used, and its interactive viewers are functional, while the Julia viewers are experimental (Julia's plotting functions work fine). Julia is the computational version — about 1.4 to 26 times faster, depending on the calculation (measured on one Apple-silicon machine). Start with [`juliaPort/docsJ/gettingStartedJ.md`](juliaPort/docsJ/gettingStartedJ.md) and [`juliaPort/docsJ/quickStartJ.md`](juliaPort/docsJ/quickStartJ.md); the differences from MATLAB are in the Atlas, section "Two implementations: MATLAB and Julia".
+The same calculations are also available as a Julia package, `GuliwerrJ`, in [`juliaPort/`](juliaPort/). It is released together with the MATLAB version, one to one, and gives the same results within numerical tolerance (checked against MATLAB reference values). MATLAB is the user-facing reference version: MATLAB is more widely used, and its interactive viewers are functional, while the Julia viewers are experimental (Julia's plotting functions work fine). Julia is the computational version — typically 2 to 7 times faster, depending on the calculation, and up to about 16 times for a single Green's-function solve. Start with [`juliaPort/docsJ/gettingStartedJ.md`](juliaPort/docsJ/gettingStartedJ.md) and [`juliaPort/docsJ/quickStartJ.md`](juliaPort/docsJ/quickStartJ.md); the differences from MATLAB are in the Atlas, section "Two implementations: MATLAB and Julia".
 
 ## Documentation
 
@@ -71,13 +71,13 @@ The same calculations are also available as a Julia package, `GuliwerrJ`, in [`j
 - Optimization Toolbox (`lsqnonlin`) — needed only for `inverseCalcs/`
 - Parallel Computing Toolbox optional — used automatically for large angular sweeps (`useParallel="auto"`), falls back to serial execution with a warning if unavailable
 - Julia version (optional, `juliaPort/`): Julia 1.13 or newer; packages are installed by Julia itself (`juliaPort/docsJ/gettingStartedJ.md`)
-- Platform: both versions are developed and tested on macOS on Apple silicon only. There the Julia version runs its linear algebra on Apple's Accelerate library; on Linux and Windows it uses OpenBLAS, which is untested so far, so speed and round-off-level results may differ
+- Platform: both versions are developed on macOS on Apple silicon, where the full test suites run; there the Julia version runs its linear algebra on Apple's Accelerate library. On Linux and Windows it uses OpenBLAS, or Intel MKL on Intel CPUs when MKL.jl is installed (`juliaPort/docsJ/quickStartJ.md`). Windows has been checked on an Intel laptop and an AMD desktop, and Linux on Intel Xeon servers; results there differ from the Mac at round-off level
 
 ## Folder structure
 
 ```
 docs/               Documentation: the Atlas, quick start, GUI guide, pitfalls and background on top; reference/ holds the function references and the per-module architecture notes
-examples/           Narrated tutorials, code-only tutorials, and case studies
+examples/           Narrated tutorials, code-only tutorials, and short demos
 juliaPort/          The Julia package GuliwerrJ with its own docs and tutorials
 guliwerr/           The MATLAB package (add to the path with guliwerr/init.m)
 ├── core/           ElastConsts, Material, CalcParams, Structure, ParallelPolicy, ProbeKernel
@@ -107,7 +107,7 @@ See [ChangelogPublic.md](docs/ChangelogPublic.md).
 
 ## Versioning
 
-Versions are numbered MAJOR.MINOR.PATCH: MAJOR marks a large restructuring of the code, MINOR new or changed functionality, PATCH fixes only. A minor release can change or remove an existing function or option; every such change is listed under **Breaking** in [ChangelogPublic.md](docs/ChangelogPublic.md), so check that list before updating. Each part is a whole number, so 6.9 is followed by 6.10. `guliwerrVersion()` returns the version you have; a `-dev` suffix means code between releases. Every major and minor release gets its own DOI; patch releases do not (cite the DOI of the minor release they belong to).
+Versions are numbered MAJOR.MINOR.PATCH by what they change for the physics: MAJOR marks a large restructuring of the code, MINOR a new calculation type or new physics, PATCH everything else — fixes, speed-ups and convenience changes to functions. Any release can change an existing function or option; a change that can break an existing script is listed under **Breaking**, and a change of results under **Changed**, in [ChangelogPublic.md](docs/ChangelogPublic.md), so check it before updating. Each part is a whole number, so 6.9 is followed by 6.10. `guliwerrVersion()` returns the version you have; a `-dev` suffix means code between releases. Every public release, patches included, is archived on Zenodo with its own DOI. To cite GuliweRR, use the DOI under [Citation](#citation), which always leads to the newest release.
 
 ## Citation
 

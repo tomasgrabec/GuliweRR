@@ -266,7 +266,7 @@ function _dswBuild(sweepResult, axisVals::AbstractVector{<:Real}, axisLabel::Abs
     contentGL = guiGridLayout(mainLayout[2, 1])
     statusLabel = guiStatusLabel(mainLayout[3, 1])
 
-    axisItems = [string(round(w; sigdigits = 4)) for w in axisVals]
+    axisItems = [guiFormatNumber(w) for w in axisVals]
     axisMenu, axisPrev, axisNext = guiDropdownStepperRow(topBarGL, 1, axisLabel, axisItems)
     switchBtn = supportsDispersion ?
         Button(topBarGL[2, 1], label = "Switch to dispersion view ->", halign = :left, tellwidth = false) : nothing

@@ -1,9 +1,20 @@
-function [obj, dispFieldOut] = calc(structure, angle, velRange, forceDir, displDir, varargin)
+function [obj, dispFieldOut] = calc(structureOrSetup, varargin)
 %%% Calculate the G_IJ surface Green's function for a Structure object.
 %%% >> obj = GreenSolver.calc(structure, angle, velRange, forceDir, displDir)
 %%% >> obj = GreenSolver.calc(..., 'ScanMode', 'isoFreq', 'Omega0', w0, 'ComputeMinus', false, 'Eta', 3e-3)
+%%% >> obj = GreenSolver.calc(gs, velRange, forceDir, displDir, 'ComputeMinus', false)
+%%%
+%%% SETUP ONCE, EVALUATE MANY: gs = GreenSolver.setup(structure, angle, 'Eta', ...,
+%%%   'ScanMode', ..., 'Omega0', ...) holds everything that depends only on
+%%%   (structure, angle) and those three options; calc(gs, velRange, I, J, ...)
+%%%   then runs only the per-velocity part and returns the bitwise same object as
+%%%   the direct call (which builds its setup the same way). For many calls on
+%%%   single velocities or short axes, e.g. a peak refinement. With a setup, the
+%%%   setup options cannot be passed again ('GreenSolver:calc:setupOption').
 %%%
 %%% INPUT:  1. structure   .. Structure object; mater(1)=substrate, mater(nLay)=surface
+%%%                           -- or a GreenSetup (GreenSolver.setup); then angle is
+%%%                           left out and the arguments start at velRange
 %%%         2. angle       .. propagation angle [degrees] — rotates dirMat in-plane
 %%%  (opt)  3. velRange    .. phase-velocity scan range [km/s]; default linspace(0.1,10,5000)
 %%%  (opt)  4. forceDir    .. force direction I (default = 1 = propagation, for TGS)
@@ -82,24 +93,10 @@ function [obj, dispFieldOut] = calc(structure, angle, velRange, forceDir, displD
 %%% ------- numerical constants -----------------------------------------------
 OMEGA_TOLERANCE    = 5e-3;  %%% frequency match for degenerate k3 detection in Calc_U
 ZERO_TOLERANCE     = 1e-4;  %%% k3 degeneracy gap threshold in CheckIdenticalRecords
-
-%%% ------- limiting absorption (see DAMPING in the docblock) ----------------
-%%% eta must sit far above roots()' accuracy on a DOUBLE root (~sqrt(eps) ~
-%%% 1.5e-8) and far below the spacing between physically distinct roots (O(1)
-%%% in these normalised units). 1e-5 to 1e-3 all satisfy that, so substrate
-%%% classification alone does not pin the value down.
-%%%
-%%% What does: eta is threaded through the whole solve, so it also sets the
-%%% SAW/Rayleigh peak's lineshape in G. A bound (non-leaky) Rayleigh peak is a
-%%% true pole of the undamped problem, so at very small eta its raw peak HEIGHT
-%%% does not converge under any finite velocity-axis sampling. Raising eta
-%%% gives the pole a finite, sampling-independent width (Lorentzian-type
-%%% broadening, peak height x FWHM conserved) at the cost of compressing the
-%%% peak and broadening genuinely leaky (pseudo-SAW) modes: the damping adds
-%%% eta*v/2 to a pole's own half-width, so a narrow leaky line can be dominated
-%%% by it. 3e-4 is the chosen compromise: residual sampling noise on a bound
-%%% peak of a few per cent (docs/reference/architecture/green.md).
-LIMITING_ABSORPTION_ETA = 3e-4;
+REPAIR_ETA_THRESH  = 1e-5;  %%% below: check B's polarisations for a parallel pair (see
+                            %%% repairParallelPolarisations; needed from eta ~1e-8 down)
+%%% The default eta (LIMITING_ABSORPTION_ETA = 3e-4, and why) and the tiny-eta
+%%% warning threshold live in setup.m, with the rest of the per-(structure, angle) setup.
 
 %%% ------- conditioning: suppress MATLAB's per-point singular-matrix warnings,
 %%% replaced at the end of this call by one consolidated warning. onCleanup
@@ -117,48 +114,78 @@ nearSingRcondWorst = Inf; %%% worst (smallest) rcond(B) seen
 laFallbackCount    = 0;   %%% times the limiting-absorption selection did not give
                           %%% exactly 3 waves and the Im(k3) tiebreak was used
 
-%%% ------- defaults and validation -------------------------------------------
-if nargin < 3 || isempty(velRange)
+%%% ------- arguments ---------------------------------------------------------
+%%% calc(structure, angle, velRange, forceDir, displDir, Name, Value, ...) or
+%%% calc(gs, velRange, forceDir, displDir, Name, Value, ...): the positional
+%%% arguments after (structure, angle) / gs are the same three, then the options.
+useSetup = isa(structureOrSetup, 'GreenSetup');
+if useSetup
+    rest = varargin;
+else
+    narginchk(2, Inf);
+    rest = varargin(2:end);
+end
+velRange = [];
+forceDir = [];
+displDir = [];
+if numel(rest) >= 1, velRange = rest{1}; end
+if numel(rest) >= 2, forceDir = rest{2}; end
+if numel(rest) >= 3, displDir = rest{3}; end
+optArgs = rest(4:end);
+
+if isempty(velRange)
     velRange = linspace(0.1, 10, 5000);
 end
-if nargin < 4 || isempty(forceDir)
+if isempty(forceDir)
     forceDir = 1;
 end
-if nargin < 5 || isempty(displDir)
+if isempty(displDir)
     displDir = 3;
 end
 %%% Name-Value options: a plain loop rather than inputParser, since a sweep calls
-%%% calc() once per point
-opts = struct('ScanMode', 'isoWavevec', 'Omega0', [], 'ComputeMinus', true, ...
-    'Eta', LIMITING_ABSORPTION_ETA);
-optNames = fieldnames(opts);
-if mod(numel(varargin), 2) ~= 0
+%%% calc() once per point. 'ComputeMinus' is per call; 'ScanMode', 'Omega0' and
+%%% 'Eta' belong to the setup and are handed on to GreenSolver.setup unchanged
+%%% (an empty value keeps the default there, as it always did here).
+computeMinus = true;
+setupArgs    = {};
+callOptNames  = {'ComputeMinus'};
+setupOptNames = {'ScanMode', 'Omega0', 'Eta'};
+if mod(numel(optArgs), 2) ~= 0
     error('GreenSolver:calc:badOption', 'Options must be Name-Value pairs.');
 end
-for iOpt = 1:2:numel(varargin)
-    name = varargin{iOpt};
-    hit  = [];
+for iOpt = 1:2:numel(optArgs)
+    name = optArgs{iOpt};
+    isCall  = false;
+    isSetup = false;
     if ischar(name) || (isstring(name) && isscalar(name))
-        hit = find(strcmpi(char(name), optNames));
+        isCall  = any(strcmpi(char(name), callOptNames));
+        isSetup = any(strcmpi(char(name), setupOptNames));
     end
-    if isempty(hit)
+    if ~(isCall || isSetup)
         error('GreenSolver:calc:badOption', ...
             'Unknown option (expected ''ScanMode'', ''Omega0'', ''ComputeMinus'' or ''Eta'').');
     end
-    if ~isempty(varargin{iOpt + 1})
-        opts.(optNames{hit}) = varargin{iOpt + 1};
+    if isSetup
+        if useSetup
+            error('GreenSolver:calc:setupOption', ...
+                ['''%s'' is fixed in the GreenSetup; build a new one with ' ...
+                 'GreenSolver.setup(structure, angle, ''%s'', ...) to change it.'], ...
+                char(name), char(name));
+        end
+        setupArgs = [setupArgs, optArgs(iOpt:iOpt+1)]; %#ok<AGROW> -- at most three pairs
+    elseif ~isempty(optArgs{iOpt + 1})
+        computeMinus = optArgs{iOpt + 1};
     end
 end
-scanMode     = opts.ScanMode;
-omega0       = opts.Omega0;
-computeMinus = opts.ComputeMinus;
-eta          = opts.Eta;
-if isempty(omega0)
-    omega0 = max(velRange);
+
+%%% ------- setup: everything that depends only on (structure, angle, options) ----
+%%% The direct call builds its setup here, so both call forms run the same code.
+if useSetup
+    gs = structureOrSetup;
+else
+    gs = GreenSolver.setup(structureOrSetup, varargin{1}, setupArgs{:});
 end
 
-validateattributes(structure, {'Structure'}, {'scalar'}, 'GreenSolver.calc', 'structure');
-validateattributes(angle, {'double'}, {'scalar', 'real', 'finite'}, 'GreenSolver.calc', 'angle');
 validateattributes(velRange, {'double'}, {'vector', 'real', 'finite', 'positive'}, 'GreenSolver.calc', 'velRange');
 validateattributes(forceDir, {'double'}, {'scalar', 'integer', '>=', 1, '<=', 3}, 'GreenSolver.calc', 'forceDir');
 validateattributes(displDir, {'double'}, {'scalar', 'integer', '>=', 1, '<=', 3}, 'GreenSolver.calc', 'displDir');
@@ -167,94 +194,26 @@ if ~(isscalar(computeMinus) && (islogical(computeMinus) || ...
     error('GreenSolver:calc:badComputeMinus', 'ComputeMinus must be true or false.');
 end
 computeMinus = logical(computeMinus);
-validateattributes(eta, {'double'}, {'scalar', 'real', 'finite', 'positive'}, 'GreenSolver.calc', 'Eta');
-validateattributes(omega0, {'double'}, {'scalar', 'real', 'finite', 'positive'}, 'GreenSolver.calc', 'Omega0');
-if ~(ischar(scanMode) || (isstring(scanMode) && isscalar(scanMode))) || ...
-        ~ismember(char(scanMode), {'isoWavevec', 'isoFreq'})
-    error('GreenSolver:calc:badScanMode', ...
-        'ScanMode must be ''isoWavevec'' or ''isoFreq''; got ''%s''', string(scanMode));
+
+%%% Unpack the setup into the names the per-velocity code below uses.
+%%% Internal layer order: iLay=1 = surface (top), iLay=nLay = substrate.
+nLay              = gs.nLay;
+nFilm             = gs.nFilm;              %%% number of film layers (0 for half-space)
+density           = gs.density;            %%% [g/cm³], internal order
+isIsotropic       = gs.isIsotropic;        %%% closed-form SH/SV degenerate branch per layer
+C3_lay            = gs.C3_lay;             %%% traction contraction (calcTractionCols)
+elTenPerm_lay     = gs.elTenPerm_lay;      %%% Gamma contraction (Calc_U_allVel)
+cumDepthFromBelow = gs.cumDepthFromBelow;  %%% film-top depths below the substrate interface
+eta               = gs.eta;
+scanMode          = gs.scanMode;
+omega0            = gs.omega0;
+if isempty(omega0)
+    omega0 = max(velRange);   %%% isoFreq reference: the top of this call's axis
 end
-if structure.nLay < 1
-    error('GreenSolver:calc:emptyStructure', 'Structure must contain at least one layer (substrate).');
-end
-
-%%% ------- layer setup -------------------------------------------------------
-%%% Internal ordering: iLay=1 = surface (top), iLay=nLay = substrate.
-%%% Structure ordering: mater(1) = substrate (bottom), mater(nLay) = surface (top).
-%%% The internal reversal matches the Every 2002 convention (free surface first).
-nLay = structure.nLay;
-
-elTen   = cell(nLay, 1);   %%% rotated elastic tensors, internal order
-density = zeros(nLay, 1);  %%% densities [g/cm³], internal order
-
-for iLay = 1:nLay
-    vIdx = nLay - iLay + 1;  %%% index into structure.mater (reversed)
-    mat0 = structure.mater(vIdx);
-
-    %%% Standard (Every/Maznev) coordinate convention: x1=propagation, x3=surface
-    %%% normal/depth, rotated within the native surface plane to the propagation angle.
-    elTen{iLay}   = mat0.GetStandardElastTensor(angle);
-    density(iLay) = mat0.rho;
-end
-
-%%% ------- near-isotropic material flag/warning -----------------------------
-%%% The check is on the material's actual computed anisotropy ratio, not on
-%%% symmClassNo. See docs/reference/architecture/green.md ("Near-isotropic materials").
-NEAR_ISO_ANGLE_STEP  = 15;    %%% coarse angular scan step [deg] for the screen
-NEAR_ISO_WARN_THRESH = 1.01;  %%% (fastest shear/slowest shear)^2 threshold
-isIsotropic = false(nLay, 1);  %%% per layer: use Calc_U_allVel's closed-form
-                                %%% SH/SV degenerate branch instead of eig()
-
-%%% Dedup via MATLAB's own warning on/off state: a sweep calls calc() once per
-%%% point, so without it this notice fires at every point. The state is
-%%% per-thread, so a parallel sweep warns at most once per pool worker, and any
-%%% serial use warns exactly once. TRADE-OFF: after the first material trips it,
-%%% a second, genuinely different near-isotropic material on the same thread
-%%% stays silent too — acceptable for a notice about an internal numerical
-%%% branch, not a correctness warning.
-WARN_ID = 'GreenSolver:calc:nearIsotropic';
-
-for iLay = 1:nLay
-    %%% The ratio is rotation-invariant: ElastConsts stores it exactly for isotropic
-    %%% and cubic constants (shearAnisotropyRatio), so those need no scan here. NaN
-    %%% (lower symmetry): scan this layer's rotated tensor.
-    anisoRatio = structure.mater(nLay - iLay + 1).elConsts.shearAnisotropyRatio;
-    if ~isfinite(anisoRatio)
-        anisoRatio = ElastConsts.CalcAnisotropyRatio(elTen{iLay}, NEAR_ISO_ANGLE_STEP);
-    end
-    isIsotropic(iLay) = anisoRatio < NEAR_ISO_WARN_THRESH;
-    if isIsotropic(iLay) && strcmp(warning('query', WARN_ID).state, 'on')
-        warning(WARN_ID, ...
-            ['Layer %d/%d (internal order, surface-first) has shear anisotropy ' ...
-             'ratio %.6f (< %.3f threshold) -- close enough to isotropic that ' ...
-             'GreenSolver uses a closed-form SH/SV basis for the degenerate shear ' ...
-             'branch instead of eig() (exact for isotropic, an approximation that ' ...
-             'improves as the ratio -> 1 for near-isotropic materials). See ' ...
-             'docs/reference/architecture/green.md, "Near-isotropic materials", for the full finding. ' ...
-             '(Shown once per session -- further occurrences, including from OTHER near-' ...
-             'isotropic materials, are suppressed; warning(''on'', ''%s'') to re-enable.)'], ...
-            iLay, nLay, anisoRatio, NEAR_ISO_WARN_THRESH, WARN_ID);
-        warning('off', WARN_ID);
-    end
-end
-
-%%% Layer thicknesses in internal order (surface-first).
-%%% relDepth = h/lambda is converted to the k_par=1 normalised units used
-%%% here via h_norm = 2*pi*relDepth, matching GammaMatrix.rawByDepth's own
-%%% convention. See docs/reference/architecture/green.md ("relDepth -> physical phase
-%%% factor") for the derivation.
-nFilm = nLay - 1;  %%% number of film layers (0 for half-space)
-if nFilm > 0
-    h = zeros(nFilm, 1);
-    for iLay = 1:nFilm
-        vIdx    = nLay - iLay + 1;  %%% internal film iLay corresponds to Structure layer vIdx
-        h(iLay) = 2*pi * structure.calcParams(vIdx).relDepth;
-    end
-    %%% cumDepthFromBelow(iLay) = sum of film thicknesses from film iLay to the bottom film.
-    %%% This is the depth of the top of film iLay below the substrate interface (x3=0).
-    H_total          = sum(h);
-    cumDepthFromBelow = H_total - [0; cumsum(h(1:end-1))];  %%% nFilm × 1
-end
+%%% The repair of parallel polarisations is needed only where the small k3 roots
+%%% are rounding noise, from eta ~1e-8 down (measured on Cu, Ni, Al and W (001)
+%%% along [100]: never at eta >= 3e-8); at the default eta it is skipped entirely.
+repairPol = eta < REPAIR_ETA_THRESH;
 
 %%% ------- scan setup -------------------------------------------------------
 velRange = velRange(:)';    %%% ensure row vector
@@ -314,7 +273,7 @@ rcondWarnThresh = nWavesForRcond * eps;
 %%% eigenvalue problem of the Stroh (1958) / Barnett-Lothe (1973) formalism,
 %%% which holds the same roots.
 %%% DetW [7 x 4] holds the velocity-INDEPENDENT part of the sextic k3-finder,
-%%% built once per layer -- see Calc_DetW_byChristoffel. Since
+%%% built once per layer by GreenSolver.setup -- see Calc_DetW_byChristoffel in setup.m. Since
 %%% w = omega^2 = v^2 is known for the whole axis up front, every point's
 %%% degree-6 coefficient vector comes from one [7x4]*[4xnVel] product:
 %%% DetAllD_lay{...}(:,iv) is ready to hand straight to roots().
@@ -330,18 +289,7 @@ WPowD     = [ones(1, nVel); wAllD; wAllD.^2; wAllD.^3];      %%% 4 x nVel
 velRangeD = sqrt(wAllD);                                     %%% complex damped velocity axis
 DetAllD_lay = cell(nLay, 1);
 for iLay = 1:nLay
-    DetW = Calc_DetW_byChristoffel(elTen{iLay}, density(iLay), k1, k2);
-    DetAllD_lay{iLay} = DetW * WPowD;     %%% 7 x nVel, damped
-end
-
-%%% ------- per-layer traction/Gamma contraction matrices --------------------
-%%% Both depend only on the layer's elastic tensor, so they are built once per
-%%% layer here: C3 for calcTractionCols, elTenPerm for Calc_U_allVel's Gamma.
-C3_lay        = cell(nLay, 1);
-elTenPerm_lay = cell(nLay, 1);
-for iLay = 1:nLay
-    C3_lay{iLay}        = reshape(squeeze(elTen{iLay}(3,:,:,:)), [3,9]);  %%% rows=l, cols=(q-1)*3+p
-    elTenPerm_lay{iLay} = reshape(permute(elTen{iLay}, [1,3,2,4]), 9, 9);
+    DetAllD_lay{iLay} = gs.DetW_lay{iLay} * WPowD;     %%% 7 x nVel, damped
 end
 
 %%% ------- whole-axis k3 / polarisation pre-pass ----------------------------
@@ -459,6 +407,12 @@ for iv = 1:nVel
             %%% film: retain all 6 partial waves
             k3_lay{iLay} = k3_all6;
             U_lay{iLay}  = U_all6;
+        end
+        %%% B's columns must be independent: repair a parallel pair at a missed
+        %%% shear degeneracy (see repairParallelPolarisations; films: same-side pairs only)
+        if repairPol
+            U_lay{iLay} = repairParallelPolarisations(U_lay{iLay}, k3_lay{iLay}, ...
+                elTenPerm_lay{iLay}, density(iLay), k1, k2, omegaD, iLay ~= nLay);
         end
     end
 
@@ -646,65 +600,6 @@ end  %%% end of calc
 %% ============================================================
 %%  LOCAL FUNCTIONS
 %% ============================================================
-
-function DetW = Calc_DetW_byChristoffel(elTen, rho, k1, k2)
-%%% Velocity-INDEPENDENT part of the sextic k3-finder.
-%%% >> DetW = Calc_DetW_byChristoffel(elTen, rho, k1, k2)
-%%%
-%%% The k3-finder needs the determinant of a 3x3 matrix of quadratics in
-%%% P (= -i k3)
-%%%
-%%%     d(ll,n)(P) = c_ln*P^2 + b_ln*P + (a_ln + rho*delta_ln*w),   w = omega^2
-%%%
-%%% a_ln, b_ln, c_ln contain no omega, so the ONLY velocity dependence is the
-%%% additive rho*delta_ln*w on the three DIAGONAL entries. A determinant is
-%%% multilinear in its rows and each row contributes at most one factor of w, so
-%%%
-%%%     Det(P; w) = D0(P) + D1(P)*w + D2(P)*w^2 + D3(P)*w^3
-%%%
-%%% exactly — a cubic in w with polynomial-in-P coefficients, which is what
-%%% lets the whole velocity axis be evaluated in one matrix product.
-%%%
-%%% OUTPUT: DetW [7 x 4] — row i = coefficient of P^(7-i) (descending, roots()'
-%%% convention), column j = coefficient of w^(j-1). The caller recovers the
-%%% per-velocity polynomial as Det = DetW * [1; w; w^2; w^3].
-%%%
-%%% D0..D3 come out exactly (no fit, no Symbolic Math Toolbox) by writing each
-%%% d entry as a BIVARIATE polynomial in (P, w) — a 3x2 coefficient matrix,
-%%% rows = P^2/P^1/P^0, columns = w^0/w^1 — so each polynomial multiplication
-%%% is a conv2(). Convolution is index-additive, so the mixed descending-P /
-%%% ascending-w ordering is harmless as long as it stays consistent.
-%%%
-%%% NOTE: k1 enters a quadratically and b linearly, so DetW depends on the
-%%% k-sign; calc() only ever builds k1=+1 (k1=-1 follows by reciprocity). k2 is
-%%% architecturally 0 in this file but is kept general here.
-
-d2 = cell(3, 3);   %%% d2{ll,n} = [3 x 2] bivariate coefficient matrix in (P, w)
-for ll = 1:3
-    for n = 1:3
-        a_ln = -elTen(ll,1,n,1)*k1*k1 ...
-               - (elTen(ll,1,n,2)+elTen(ll,2,n,1))*k1*k2 ...
-               - elTen(ll,2,n,2)*k2*k2;
-        b_ln = -1i*(elTen(ll,1,n,3)+elTen(ll,3,n,1))*k1 ...
-               - 1i*(elTen(ll,2,n,3)+elTen(ll,3,n,2))*k2;
-        c_ln =  elTen(ll,3,n,3);
-        M = complex(zeros(3, 2));
-        M(:,1) = [c_ln; b_ln; a_ln];       %%% w^0 column: the original quadratic
-        M(3,2) = rho * (ll == n);           %%% w^1 column: only the P^0 diagonal term
-        d2{ll,n} = M;
-    end
-end
-
-tp = @(x, y, z) conv2(x, conv2(y, z));   % triple bivariate polynomial product
-
-DetW = tp(d2{3,3}, d2{1,1}, d2{2,2}) ...
-     + tp(d2{3,1}, d2{1,2}, d2{2,3}) ...
-     + tp(d2{2,1}, d2{1,3}, d2{3,2}) ...
-     - tp(d2{3,1}, d2{1,3}, d2{2,2}) ...
-     - tp(d2{3,3}, d2{1,2}, d2{2,1}) ...
-     - tp(d2{1,1}, d2{2,3}, d2{3,2});
-end
-
 
 function identM = CheckIdenticalRecords_allVel(k3M, zeroTolerance)
 %%% Detect degenerate k3 pairs (two k3 values nearly equal) — occurs at high-symmetry
@@ -973,6 +868,59 @@ for c0 = 1:CHUNK:nVel
 end  %%% velocity chunk
 end
 
+
+function U = repairParallelPolarisations(U, k3, elTenPerm, rho, k1, k2, omega, sameSide)
+%%% Make the polarisations of the waves entering B pairwise non-parallel.
+%%%
+%%% >> U = repairParallelPolarisations(U, k3, elTenPerm, rho, k1, k2, omega, sameSide)
+%%%
+%%% For each pair n < m of columns (with sameSide, only waves with the same sign
+%%% of Im(k3)) whose unit polarisations have |U(:,n)'*U(:,m)| > 1 - 1e-6, and
+%%% whose Gamma(k3(m)) - rho*omega^2*I is numerically rank 1 (sigma_2 < 1e-6
+%%% sigma_1, a 2-D near-null space), U(:,m) becomes the unit vector of that
+%%% near-null space orthogonal to U(:,n). Julia: _repair_parallel_polarisations!.
+%%%
+%%% Why: at a shear degeneracy on the propagation direction (both shear waves at
+%%% k3 -> 0, e.g. Cu(001) along [100] at v = sqrt(c44/rho)) with a tiny eta, the
+%%% sextic has a 4-fold root that root finding resolves only to ~eps^(1/4).
+%%% Whether and how CheckIdenticalRecords pairs those roots is then a matter of
+%%% rounding (roots() on x86: overlapping and cross-side pairs; Julia: a gap
+%%% of 1.30e-4 > ZERO_TOLERANCE, no pair), and the waves can come out with the
+%%% same polarisation: singular B, G = NaN. The two waves span the 2-D
+%%% eigenspace, so the orthogonal choice is the physical one. Films: an up- and
+%%% a down-going wave may legitimately share a polarisation (e.g. SH), hence
+%%% sameSide. Never taken at ordinary eta (B is then far from singular).
+nc = size(U, 2);
+%%% all pairs at once first (one product): nothing near parallel -> nothing to do
+ovl = abs(U' * U);
+ovl(1:nc+1:end) = 0;
+if ~any(ovl(:) > 1 - 1e-6)
+    return
+end
+for a = 1:nc-1
+    for b = a+1:nc
+        if sameSide && ((imag(k3(a)) > 0) ~= (imag(k3(b)) > 0))
+            continue
+        end
+        if ~(abs(U(:, a)' * U(:, b)) > 1 - 1e-6)
+            continue
+        end
+        kVec  = kVecCols(k1, k2, k3(b));
+        Gamma = reshape(elTenPerm * outerCols(kVec, kVec), 3, 3) - rho * omega^2 * eye(3);
+        [~, S, V] = svd(Gamma);
+        s = diag(S);
+        if ~(s(2) < 1e-6 * s(1))
+            continue
+        end
+        un = U(:, a);
+        u  = (un' * V(:, 3)) * V(:, 2) - (un' * V(:, 2)) * V(:, 3);   %%% un' * u = 0
+        nu = norm(u);
+        if nu > 1e-3
+            U(:, b) = u / nu;
+        end
+    end
+end
+end
 
 function GvalFull = calcGFullFromPartialWaves(invB, U, phase, omega)
 %%% Build the full 3x3 G_IJ tensor (all nine force/displacement pairs) at one

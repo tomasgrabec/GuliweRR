@@ -120,14 +120,23 @@ Apple Accelerate (the macOS backend, `BlasBackend.jl`): `BLAS.set_num_threads` d
 it, and its own single/multi switch acts on the calling OS thread only. This function sets
 that switch for the calling thread as well; the body of every task in a threaded loop must
 additionally be wrapped in [`with_task_blas_single`](@ref) (as `forEachElement` does).
+
+Intel MKL (`BlasBackend.jl`): `BLAS.set_num_threads` reaches only MKL's BLAS domain, so this
+function also sets and restores MKL's own count for all domains (LAPACK included). With
+`nthreads == 1` it warns once per process if the pin did not reach the library (MKL, or a
+library GuliwerrJ cannot pin, e.g. AOCL without `OMP_NUM_THREADS`).
 """
 function with_blas_threads(f, nthreads::Integer = 1)
     previous = BLAS.get_num_threads()
+    mklPrevious = _mkl_get_threads()               # `nothing` unless MKL is forwarded
     BLAS.set_num_threads(nthreads)
+    mklPrevious === nothing || _mkl_set_threads!(nthreads)
+    nthreads == 1 && _check_pinned_once()
     try
         return _with_accel_threads(f, nthreads)
     finally
         BLAS.set_num_threads(previous)
+        mklPrevious === nothing || _mkl_set_threads!(mklPrevious)
     end
 end
 

@@ -106,7 +106,7 @@
 using LinearAlgebra
 
 using ...CoreTypes: Structure, CalcParams, Material, ElastConsts, nlay, str_basis_vec_l,
-                     GetIndOf2DReduct_15of21, Any2Tensor, ElastRotReductMat,
+                     GetIndOf2DReduct_15of21, Any2Tensor, ElastRotReductMat, task_scratch,
                      GetStandardDirMat, CalcRotMat
 
 export GammaMatrix, SAWBoundary, LambBoundary, calc,
@@ -236,40 +236,43 @@ function rawByDepth(calcParams::CalcParams)
     delta = Matrix{Float64}(I, legO, legO)
 
     indRedEl, nRedEl = GetIndOf2DReduct_15of21()
-    rawTensor = zeros(ComplexF64, bVL, bVL, nRedEl, 3)
+    rawTensor = Array{ComplexF64,4}(undef, bVL, bVL, nRedEl, 3)
+    consts = zeros(Float64, 21)
 
+    # Each element is written straight into rawTensor, with the arithmetic of the MATLAB
+    # formulation (upper-triangle matrices triu_K*, then K0/K2 = triu + transpose(strict
+    # upper), K1 = 1i * (triu - transpose(strict upper))) reproduced element by element --
+    # including the `+ 0.0` / `0.0 -` against the empty triangle -- so the result is
+    # bit-identical to building those bVL x bVL temporaries (six per constant: ~60 % of a
+    # cold single solve's allocation at legOrder 150).
     for iconst in 1:nRedEl
-        consts = zeros(Float64, 21)
+        fill!(consts, 0.0)
         consts[indRedEl[iconst]] = 1.0
         cTen = Any2Tensor(consts, 10)   # triclinic dummy (symmNo = 10)
 
-        triu_K0  = zeros(Float64, bVL, bVL)
-        triu_K1a = zeros(Float64, bVL, bVL)
-        triu_K1b = zeros(Float64, bVL, bVL)
-        triu_K2  = zeros(Float64, bVL, bVL)
-
-        for ind1 in 1:bVL
+        @inbounds for ind1 in 1:bVL
             iL1 = mod(ind1 - 1, legO)     # 0-indexed Legendre order of row
             iD1 = cld(ind1, legO)         # direction index 1-3 (ceil division)
-            for ind2 in ind1:bVL          # upper triangle only
+            for ind2 in ind1:bVL          # upper triangle; the lower one is its mirror
                 iL2 = mod(ind2 - 1, legO)
                 iD2 = cld(ind2, legO)
 
-                triu_K0[ind1, ind2]  = cTen[iD1, 1, iD2, 1] * (2π)^2 * delta[iL1 + 1, iL2 + 1]
-                triu_K1a[ind1, ind2] = cTen[iD1, 1, iD2, 3] *  (2π)  * legN[iL2 + 1, iL1 + 1]
-                triu_K1b[ind1, ind2] = cTen[iD1, 3, iD2, 1] * (-2π)  * legN[iL1 + 1, iL2 + 1]
-                triu_K2[ind1, ind2]  = cTen[iD1, 3, iD2, 3]          * legD[iL1 + 1, iL2 + 1]
+                k0  = cTen[iD1, 1, iD2, 1] * (2π)^2 * delta[iL1 + 1, iL2 + 1]
+                k1a = cTen[iD1, 1, iD2, 3] *  (2π)  * legN[iL2 + 1, iL1 + 1]
+                k1b = cTen[iD1, 3, iD2, 1] * (-2π)  * legN[iL1 + 1, iL2 + 1]
+                k2  = cTen[iD1, 3, iD2, 3]          * legD[iL1 + 1, iL2 + 1]
+                k1  = k1a + k1b
+
+                rawTensor[ind1, ind2, iconst, 1] = k0 + 0.0
+                rawTensor[ind1, ind2, iconst, 2] = im * (k1 - 0.0)
+                rawTensor[ind1, ind2, iconst, 3] = k2 + 0.0
+                if ind2 > ind1
+                    rawTensor[ind2, ind1, iconst, 1] = 0.0 + k0
+                    rawTensor[ind2, ind1, iconst, 2] = im * (0.0 - k1)
+                    rawTensor[ind2, ind1, iconst, 3] = 0.0 + k2
+                end
             end
         end
-
-        triu_K1 = triu_K1a .+ triu_K1b
-
-        # symmetrise: K0 and K2 are real-symmetric; K1 is Hermitian (1i x antisymmetric).
-        # `transpose`, not `'`, mirrors MATLAB's `.'` here -- these are still plain Float64
-        # matrices at this point (the `im *` below is the only complex-promoting step).
-        rawTensor[:, :, iconst, 1] = triu_K0 .+ transpose(triu(triu_K0, 1))
-        rawTensor[:, :, iconst, 2] = im .* (triu_K1 .- transpose(triu(triu_K1, 1)))
-        rawTensor[:, :, iconst, 3] = triu_K2 .+ transpose(triu(triu_K2, 1))
     end
     return rawTensor
 end
@@ -473,9 +476,16 @@ computed if `nothing`, same length check.
 
 Port of `GammaMatrix.calc`. The block-diagonal matrices are preallocated and filled block by
 block, and each layer's `sum_c c * dK/dc` is one matrix-vector product over the 15 constants.
+
+`scratch = true` (internal, Julia only): the three matrices and the per-layer products are
+task-scratch arrays (`core/TaskScratch.jl`), so the returned `GammaMatrix` is valid only until
+the task's next `scratch = true` call -- for a caller that uses it and drops it
+(`calc(::RitzSolverSAW)`; the public [`calcWithGamma`](@ref) returns fresh matrices). Same
+values bit for bit.
 """
 function calc(structure::Structure, ::SAWBoundary, angleDeg::Real = 0.0;
-              dKdC_cell = nothing, d2KdCdD_cell = nothing, redElastCell = nothing)
+              dKdC_cell = nothing, d2KdCdD_cell = nothing, redElastCell = nothing,
+              scratch::Bool = false)
     n = nlay(structure)
     if dKdC_cell === nothing && d2KdCdD_cell === nothing
         dKdC_cell, d2KdCdD_cell = derivsByDepth(structure)
@@ -493,9 +503,15 @@ function calc(structure::Structure, ::SAWBoundary, angleDeg::Real = 0.0;
     end
 
     strBVL = sum(structure.calcParams[i].basisVecL for i in 1:n; init = 0)
-    gMatAll       = zeros(ComplexF64, strBVL, strBVL)
-    gMatAll_dD    = zeros(ComplexF64, strBVL, strBVL)
-    nMatAll       = zeros(Float64, strBVL, strBVL)
+    if scratch
+        gMatAll    = fill!(task_scratch(:gammaMatrix_K, ComplexF64, strBVL, strBVL), 0)
+        gMatAll_dD = fill!(task_scratch(:gammaMatrix_dKdD, ComplexF64, strBVL, strBVL), 0)
+        nMatAll    = fill!(task_scratch(:gammaMatrix_M, Float64, strBVL, strBVL), 0)
+    else
+        gMatAll       = zeros(ComplexF64, strBVL, strBVL)
+        gMatAll_dD    = zeros(ComplexF64, strBVL, strBVL)
+        nMatAll       = zeros(Float64, strBVL, strBVL)
+    end
 
     r0 = 0
     for ilay in 1:n
@@ -513,6 +529,15 @@ function calc(structure::Structure, ::SAWBoundary, angleDeg::Real = 0.0;
             mul!(vec(gMatAll_dD), reshape(d2KdCdD_cell[ilay], bVL * bVL, 15), cc)
             gMatAll    .*= normFac
             gMatAll_dD .*= normFac
+        elseif scratch
+            # `A * c` promotes `c` to complex and calls zgemv: the same call into scratch
+            cc = ComplexF64.(c)
+            gLay  = reshape(mul!(task_scratch(:gammaMatrix_gLay, ComplexF64, bVL * bVL),
+                                 reshape(dKdC_cell[ilay], bVL * bVL, 15), cc), bVL, bVL)
+            dGLay = reshape(mul!(task_scratch(:gammaMatrix_dGLay, ComplexF64, bVL * bVL),
+                                 reshape(d2KdCdD_cell[ilay], bVL * bVL, 15), cc), bVL, bVL)
+            @views gMatAll[r, r]    .= gLay  .* normFac
+            @views gMatAll_dD[r, r] .= dGLay .* normFac
         else
             gLay  = reshape(reshape(dKdC_cell[ilay],    bVL * bVL, 15) * c, bVL, bVL)
             dGLay = reshape(reshape(d2KdCdD_cell[ilay], bVL * bVL, 15) * c, bVL, bVL)

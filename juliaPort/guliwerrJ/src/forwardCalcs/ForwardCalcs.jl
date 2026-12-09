@@ -36,7 +36,8 @@ using ..Solvers: RitzSolverSAW, RitzSolverLamb, calcDisplacement,
                   pruneEigVecs, ritzStructurePrecompute,
                   ritzGramBlocks, gaugeBackMap, RawCellFor, kPolynomial, ZgvNewton
 import ..Solvers: RitzWorkspace          # + a constructor from a RitzWavelengthSweep (CalcCommon.jl)
-using ..Solvers.Ritz: _contract_depth_rho!, _structure_from_gram!, _check_workspace
+using ..Solvers.Ritz: _contract_depth_rho!, _structure_from_gram!, _check_workspace,
+                      _calcDisplacement_scratch
 using ..Solvers.Christoffel: DEGENERATE_REL_TOL
 
 include("CalcCommon.jl")

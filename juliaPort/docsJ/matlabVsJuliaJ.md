@@ -38,7 +38,7 @@ detail.
 | Error type | `error('Class:method:id', ...)` with an identifier you can catch by ID | A Julia exception (`ArgumentError`, `DomainError`, ...) whose message starts with the same identifier: `ArgumentError("ModeAssociation:fromSweep:angleNotFound -- ...")`. Catch by type and test the message (`occursin("angleNotFound", sprint(showerror, e))`) |
 | Wrong argument type | `validateattributes` error | Usually a `MethodError` (no method for that argument type) or a `TypeError` on a typed keyword |
 | `phaseVels` on a tensor whose Christoffel matrix has a negative eigenvalue (a non-positive-definite, physically unstable tensor) | Returns complex velocities silently | Throws `DomainError` from `sqrt`. A physically valid tensor never triggers it |
-| Warnings | `warning('Class:method:id', ...)`, silenced with `warning('off', id)` | `@warn` with the same identifier at the start of the message. There are no warning IDs to switch off: silence a block with `using Logging; with_logger(NullLogger()) do ... end`. Most warnings fire on every call, as in MATLAB; the ones MATLAB shows once per session (`legOrder` too low for the Ritz-only classification, Green axis step too coarse, near-isotropic Green notice) are also once per session here |
+| Warnings | `warning('Class:method:id', ...)`, silenced with `warning('off', id)` | `@warn` with the same identifier at the start of the message. There are no warning IDs to switch off: silence a block with `using Logging; with_logger(NullLogger()) do ... end`. Most warnings fire on every call, as in MATLAB; the ones MATLAB shows once per session (`legOrder` too low for the Ritz-only classification, Green axis step too coarse, near-isotropic Green notice) are also once per session here, also across threads; each `Distributed` worker process is a session of its own and warns once |
 
 ## 3. Numerical differences
 
@@ -85,18 +85,22 @@ golden tests.
 | `calcDisplacement`, modal shapes and every plot built from them | Yes, up to round-off, for every non-degenerate mode: both languages rotate each mode so that its largest in-plane Legendre coefficient is real and positive | Element-wise |
 | Velocities, scores, classifications | Yes, to round-off | Element-wise, with a tolerance |
 
-### 3.4 Linear-algebra backend (Apple Accelerate)
+### 3.4 Linear-algebra backend (Apple Accelerate, Intel MKL)
 
 On macOS 13.4 or later, `using GuliwerrJ` points Julia's BLAS/LAPACK at Apple's Accelerate
-framework, for the whole session (your own `eigen`/`*` calls included); everywhere else it
-stays on OpenBLAS. `blasBackend()` says which is active.
+framework, for the whole session (your own `eigen`/`*` calls included). On an Intel CPU with
+MKL.jl installed in your environment it loads MKL instead (`quickStartJ.md`); everywhere else it
+stays on OpenBLAS. `blasBackend()` says which is active. MATLAB ships its own MKL (or Accelerate)
+and does not expose the choice.
 
 | Topic | Detail |
 |---|---|
-| Agreement | Round-off, not bitwise: eigenvalues move by ~1e-11 relative between the backends (and between macOS and Linux). Never compare a Mac result with a Linux one, or with a run under the other backend, by `==` |
-| Opt-out | `GULIWERRJ_BLAS=openblas` in the environment before `using GuliwerrJ` (read once, at load). Any value other than `openblas`/`accelerate` warns and keeps Accelerate |
-| Thread control | `BLAS.set_num_threads` does not reach Accelerate, whose single/multi-thread switch acts per OS thread. GuliwerrJ's own loops handle it; for your own loops see §4 |
+| Agreement | Round-off, not bitwise: eigenvalues move by ~1e-11 relative between the backends (and between macOS and Linux). Never compare a Mac result with a Linux one, or with a run under another backend, by `==` |
+| Opt-out | `GULIWERRJ_BLAS=openblas` in the environment before `using GuliwerrJ` (read once, at load). `GULIWERRJ_BLAS=mkl` forces MKL on any non-Apple CPU (when installed). Any other value warns and keeps the default |
+| Thread control | `BLAS.set_num_threads` does not reach Accelerate, whose single/multi-thread switch acts per OS thread, nor MKL's LAPACK. GuliwerrJ's own loops handle both; for your own loops see §4 |
 | Old macOS | Below 13.4: OpenBLAS, with a one-time warning. 13.4–14.x: Accelerate without its threading API (threads cannot be pinned), with a one-time warning |
+| Old OpenBLAS | On OpenBLAS (Linux, Windows, the opt-out), Julia 1.13.0–1.13.3 ship OpenBLAS_jll 0.3.30+0, whose allocator lock stops threads scaling at ~8; `using GuliwerrJ` warns once. Use Julia 1.13.4 or newer (`pitfallsJ.md` jNUM7) |
+| Other libraries | AOCL, BLIS and MKL on AMD gave no gain or failed in the November 2026 measurements; details and the Windows single-solve note in `pitfallsJ.md` jNUM8 |
 | `AppleAccelerate` package | Do not load it in a session with FFTW: its FFT extension overrides FFTW's complex `plan_fft` and throws for any length that is not a power of 2. GuliwerrJ does not use that package and protects its own FFTs; FFTs in your own code are not protected |
 
 ### 3.5 Remaining round-off and path differences
@@ -116,7 +120,7 @@ stays on OpenBLAS. `blasBackend()` says which is active.
 |---|---|---|
 | Thread pool | Acquired at run time (`parpool`, `ParallelPolicy.ensureThreadPool`) | Fixed when the process starts: `julia -t auto` (or `-t N`, or `JULIA_NUM_THREADS`). Without it `Threads.nthreads() == 1` and every sweep runs serially, correctly and silently (`pitfallsJ.md` jNUM5) |
 | `useParallel` | `"auto"` (parallel from 20 items), `"always"`, `"never"` | `:auto` (parallel from `AUTO_THRESHOLD = 20` items), `:always`, `:never` |
-| Nested parallel loops | Forbidden (`parfor` inside `parfor`), so outer loops stay serial | Allowed and composable: tasks nest without oversubscribing threads |
+| Nested parallel loops | Forbidden (`parfor` inside `parfor`), so outer loops stay serial | Allowed and composable: tasks nest without oversubscribing the threads of one process (separate Julia processes do not coordinate: `largeCalculationsJ.md` §7). For batches, put the threads at the outer level (`largeCalculationsJ.md` §1) |
 | Shared variables in a loop | `parfor` refuses a loop that writes a broadcast variable | Nothing stops a data race; write only to disjoint slots (`pitfallsJ.md` jNUM1) |
 | Worker memory | Each `parfor` worker gets its own copies | Threads share memory: no copies, and no protection either |
 | BLAS threads | Not managed | A threaded batch of solves runs fastest with BLAS on one thread: wrap the loop in `with_blas_threads(1) do ... end` and each task's body in `with_task_blas_single(() -> ...)` (the second matters on Accelerate, §3.4). Leave a single large solve alone. GuliwerrJ's own loops (`forEachElement`, `forEachElementPooled`) do this already |
@@ -124,6 +128,21 @@ stays on OpenBLAS. `blasBackend()` says which is active.
 | `ProbeKernel` weight function | Called from one thread | With 4096 quadrature nodes or more, `sample` (used by every spot-averaged Green calculation) calls the weight function from several threads at once: a weight function of your own must not write to shared state. The built-in kernels are safe |
 | `RitzWorkspace`, `ritzSAWPrecompute!`, `ritzSensitivities!` | No counterpart (`eig` allocates per call) | Julia only: one workspace per task (`forEachElementPooled`), and arrays returned by `ritzSAWPrecompute!` live only until the next call on that workspace (`pitfallsJ.md` jNUM2) |
 | Batches of independent sweeps | `parfor` over the batch | Worker processes (`Distributed`) scale better than threads for long batches; see `largeCalculationsJ.md` |
+
+**Speed.** Measured November 2026 with GuliweRR's cross-platform benchmark (half-space Ritz and
+Green sweeps, a layered sweep, one elasticity inversion per item):
+
+| Machine | One core | Independent jobs on a process pool (`parfor` with `parpool('Processes')` / Julia worker processes) | One job in parallel (MATLAB thread pool / Julia's own threading) |
+|---|---|---|---|
+| 44-core Intel Xeon, MATLAB R2023b, Julia 1.13.4 with MKL | Julia 3.6–6.5× faster | Julia 3.3–6.3× faster (both pools scale alike, ~22× on 44) | Julia 3–7× faster on sweeps, 18× on one inversion (MATLAB's thread pool does not speed up an inversion) |
+| 12-core Apple M4 Pro, MATLAB R2025b, Julia 1.13 with Accelerate | Julia 3–5× faster (one inversion about 4×) | Julia 3–7× faster (both pools scale 5.5–7× on 12 processes) | one inversion: Julia's threads 3.5×, MATLAB's thread pool 1.4× over one core, so Julia about 10× faster |
+| 16-core AMD Ryzen 9, Windows | Julia 3–6× faster (one inversion about 4×) | Julia 2–4× faster | not measured |
+
+For batches, MATLAB on a process pool is a few times slower than Julia, not an order of magnitude;
+the order of magnitude appears for single large jobs that must run in parallel (inversions, fits).
+A single large Ritz solve gains least (about 1.5–2× at the largest sizes), since its eigen-solve
+is dominated by the linear-algebra library; everything around the solve (assembly,
+classification, the Green's function) gains more.
 
 ## 5. Not ported, and options that differ
 
@@ -137,7 +156,8 @@ stays on OpenBLAS. `blasBackend()` says which is active.
 | `retentionLevel` defaults | Same as MATLAB: `:full` on single angles and angular sweeps, `:none` on the 2D sweeps (set `:full` for branch tracking and the dispersion viewer); plates accept only `:full`/`:none` |
 | `greenComponentData(result, 'spot')` and other components | Same as MATLAB: only `G13eff` is stored, any other component is one Green solve per angle; `"spot"` is experimental, as in MATLAB |
 | Modal-shape field normalisation | Same as MATLAB: by the positive maximum only, so a negative-dominant mode can exceed `[-1, 1]`; the Julia plot sets its colour range from the data (§6) |
-| — | Julia only: `RitzWorkspace`, `ritzSAWPrecompute!`, `ritzSensitivities!`, `forEachElementPooled`, `with_blas_threads`, `with_task_blas_single`, `blasBackend()` |
+| `gs = GreenSolver.setup(structure, angle, 'Eta', e, 'ScanMode', m, 'Omega0', w0)`; `g = GreenSolver.calc(gs, vel, I, J)`, then `g.G_eff` / `g.GFull` | `gs = green_setup(structure, angle; eta, scanMode, omega0)`; `green_component(gs, vel, I, J; side = :eff)` / `green_gfull(gs, vel)`. Same split of options (eta, scan mode and omega0 fixed in the setup) and the same guarantee: bitwise the direct call |
+| — | Julia only: `RitzWorkspace`, `ritzSAWPrecompute!`, `ritzSensitivities!`, `forEachElementPooled`, `with_blas_threads`, `with_task_blas_single`, `blasBackend()`, `green_component`, `green_gfull` (one component or the tensor without the `GreenSolver` object; MATLAB reads them off the object) |
 
 ## 6. Plots and viewers
 

@@ -425,6 +425,12 @@ classdef StructureControlGUI < handle
             for k = 1:structIn.nLay
                 obj.populatePanelFromLayer(k, structIn.mater(k), structIn.calcParams(k));
             end
+            %%% a stack opens on "Full stack (Layered)": the construction default
+            %%% "Single layer (HS)" would silently treat only one layer of it
+            if structIn.nLay >= 2
+                obj.layerModeGroup.SelectedObject = obj.layerModeFullBtn;
+                obj.onLayerModeToggle();   % programmatic selection does not fire SelectionChangedFcn
+            end
             GuiCommon.setStatusOk(obj.statusLine, ...
                 sprintf('Loaded %d-layer structure "%s"', structIn.nLay, structIn.name));
         end
@@ -439,7 +445,7 @@ classdef StructureControlGUI < handle
                 p.dirMatFields{1, c}.Value = mater0.dirMat(1, c);
                 p.dirMatFields{2, c}.Value = mater0.dirMat(2, c);
             end
-            p.libraryDropdown.Value = 0;
+            p.libraryDropdown.Value = obj.matchLibraryRow(mater0);   % 0 = custom
             p.hillToggle.Value = false;
             obj.panels{k}.hillSource = [];
             p.rhoField.Value = mater0.rho;
@@ -1195,6 +1201,29 @@ classdef StructureControlGUI < handle
                     items{end+1} = sprintf('%s (%s, T=%s)', lib.name(r), lib.variant(r), lib.T(r)); %#ok<AGROW>
                 end
                 data(end+1) = r; %#ok<AGROW>
+            end
+        end
+
+        function row = matchLibraryRow(~, mater0)
+        %%% The materials-library row whose symmetry, density and Voigt constants equal
+        %%% mater0's within rounding (relative 1e-5), 0 ("custom") when none does
+        %%% >> row = matchLibraryRow(obj, mater0)
+        %%%
+        %%% So a structure built from Material.FromLibrary('Cu') shows "Cu" in the
+        %%% dropdown instead of "custom". The library entry is not stored on the
+        %%% Material, hence the value comparison; the first matching row wins.
+            row = 0;
+            lib = Material.ListLibrary();
+            voigt0 = mater0.elConsts.voigt;
+            for r = 1:height(lib)
+                if lib.symmNo(r) ~= mater0.elConsts.symmClassNo || abs(lib.rho(r) - mater0.rho) > 1e-5 * lib.rho(r)
+                    continue
+                end
+                voigtR = ElastConsts(lib.consts{r}, lib.symmNo(r)).voigt;
+                if max(abs(voigtR - voigt0), [], 'all') <= 1e-5 * max(abs(voigtR), [], 'all')
+                    row = r;
+                    return
+                end
             end
         end
 

@@ -30,7 +30,7 @@ classdef ElasticityInversion < handle & matlab.mixin.Copyable
 %%%       REFINEMENT from the tracked theta* rather than 2P further full sagittal scans.
 %%%     PASS 3, the pulse-echo phase-velocity and bulk-modulus channels -- direct
 %%%       evaluation plus a central difference, no association, no tracking.
-%%%   Then it promotes the rebound association (and, under the "chained" anchor policy,
+%%%   Then it promotes the rebound association (and, under the non-default "chained" anchor policy,
 %%%   the updated anchors) to the live state ONLY when the pooled cost improved, so a
 %%%   rejected trial step cannot corrupt the tracking.
 %%%
@@ -91,7 +91,13 @@ classdef ElasticityInversion < handle & matlab.mixin.Copyable
                                                % free constants optimised at once from the
                                                % initial guess. range(1) is unused when
                                                % stepwise=false.
-        anchorPolicy(1,:)     char    = 'chained'   % 'fixed' | 'chained'
+        anchorPolicy(1,:)     char    = 'fixed'     % 'fixed' | 'chained'. 'fixed' (default):
+                                                    % a chained anchor
+                                                    % lets a pseudo-SAW identity drift onto a
+                                                    % neighbouring near-degenerate mode and stay
+                                                    % there (Cu(001), 5-10 % guess: up to 2.7 %
+                                                    % in C44, 0.21 % with 'fixed'); Rayleigh and
+                                                    % limiting points recover the same with either
         rebindVelocityWindow(1,1) double  = ModeAssociation.DEFAULT_REBIND_WINDOW   % [km/s]
         includePseudoSAW(1,1) logical = true        % pseudo-Rayleigh points contribute residual
                                                       % rows by DEFAULT: a TGS angular map can be
@@ -177,7 +183,7 @@ classdef ElasticityInversion < handle & matlab.mixin.Copyable
         %%%                             analysis shared by every dataset)
         %%%        5. invertedLayerNo .. index of the layer whose elasticity is inverted;
         %%%                             SHARED across every dataset (same layer position)
-        %%% Name-Value: AnchorPolicy ('fixed'|'chained', default 'chained'),
+        %%% Name-Value: AnchorPolicy ('fixed'|'chained', default 'fixed'),
         %%%             RebindVelocityWindow (default 1.0 km/s),
         %%%             IncludePseudoSAW (default: the sensitivity's; an explicit value
         %%%                 must equal it -- see the property),

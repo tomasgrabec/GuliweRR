@@ -15,9 +15,17 @@ classdef IsofreqAngSweepViewerGUI < handle
 %%% plotting function.
 %%%
 %%% In 'polar' view the map is drawn in Cartesian X/Y (pol2cart of angle and
-%%% kParRange): a click is converted back with cart2pol, the crosshair is placed
-%%% with pol2cart, and the angle/kParRange range fields do not apply (they are
-%%% disabled; the colour range still applies).
+%%% kParRange): a click is converted back with cart2pol and the crosshair is
+%%% placed with pol2cart. The angle/kParRange range fields act there too, by
+%%% cropping the drawn DATA rather than setting axis limits (the axes hold X/Y):
+%%% the angle range draws only that wedge, the kParRange range only that annulus
+%%% (kParRange stays the true radius, so a kParRange minimum above the data's
+%%% leaves an empty centre), each with its grid lines and labels, and the axes
+%%% fit what is drawn. A blank field is that limit from the data; an inverted
+%%% pair is ignored, as in the Cartesian view. The colour range applies as usual
+%%% and does not move under a crop (the log scale stays normalised to the whole
+%%% map's peak). The field values carry over a cartesian <-> polar switch, and
+%%% setAxisRange works in both views. A click snaps to the shown samples only.
 %%%
 %%% Click-to-select fires OnPointSelected(angle, kParVal) directly from the
 %%% clicked point -- simpler than AngSweepViewerGUI's own nearest-angle-
@@ -155,12 +163,12 @@ classdef IsofreqAngSweepViewerGUI < handle
             onRangeEdit = @(~,~) obj.applyAxisRange();
 
             [obj.xMinField, obj.xMaxField] = GuiCommon.rangeFieldPair(sideGl, ...
-                'Angle [deg] min/max', num2str(min(obj.sweepResult.angles)), ...
-                num2str(max(obj.sweepResult.angles)), onRangeEdit);
+                'Angle [deg] min/max', sprintf('%.10g', min(obj.sweepResult.angles)), ...
+                sprintf('%.10g', max(obj.sweepResult.angles)), onRangeEdit);
 
             [obj.yMinField, obj.yMaxField] = GuiCommon.rangeFieldPair(sideGl, ...
-                'kParRange min/max', num2str(min(obj.sweepResult.kParRange)), ...
-                num2str(max(obj.sweepResult.kParRange)), onRangeEdit);
+                'kParRange min/max', sprintf('%.10g', min(obj.sweepResult.kParRange)), ...
+                sprintf('%.10g', max(obj.sweepResult.kParRange)), onRangeEdit);
 
             %%% Colour min/max -- fields start empty; populated from the
             %%% first draw's own CLim by onGraphChanged, same "re-default
@@ -186,17 +194,45 @@ classdef IsofreqAngSweepViewerGUI < handle
                 x = angleVal; y = kParVal;
             end
         end
-    end
 
-    %%% ===================================================================
-    %%% Callbacks -- public (not Access=private): same convention every
-    %%% other viewer in this project uses, so tests can call these directly.
-    %%% ===================================================================
-    methods
-        function onGraphChanged(obj)
-        %%% Redraw the map for the currently selected scale/plot-type
-        %%% >> onGraphChanged(obj)
-            cla(obj.mapAxes);
+        function r = polarRange(obj)
+        %%% [aMin aMax kMin kMax] of the polar crop, read from the angle/kParRange
+        %%% fields: a blank or unparseable entry is NaN (that limit from the
+        %%% data), an empty or inverted pair is [NaN NaN] (ignored, as
+        %%% GuiCommon.applyFieldLimit ignores it in the Cartesian view)
+        %%% >> r = polarRange(obj)
+            r = str2double({obj.xMinField.Value, obj.xMaxField.Value, ...
+                            obj.yMinField.Value, obj.yMaxField.Value});
+            for p = [1, 3]
+                if r(p + 1) <= r(p)   % false whenever either is NaN
+                    r(p:p + 1) = NaN;
+                end
+            end
+        end
+
+        function [angMask, kMask] = shownSamples(obj)
+        %%% Masks of the angle and kParRange samples the map shows: all in the
+        %%% Cartesian view (axis limits only clip), the polar crop's samples in
+        %%% polar view -- the same inclusive test, with the same round-off
+        %%% tolerance, as Vis.plotPolarHeatmap's own crop
+        %%% >> [angMask, kMask] = shownSamples(obj)
+            angMask = true(size(obj.sweepResult.angles));
+            kMask   = true(size(obj.sweepResult.kParRange));
+            if ~obj.isPolar()
+                return
+            end
+            r = obj.polarRange();
+            angMask = inRange(obj.sweepResult.angles, r(1:2));
+            kMask   = inRange(obj.sweepResult.kParRange, r(3:4));
+        end
+
+        function ok = drawMap(obj)
+        %%% Draw the map for the current scale/plot type into mapAxes -- in
+        %%% polar view cropped to the angle/kParRange fields (polarRange).
+        %%% Errors go to the status line.
+        %%% >> ok = drawMap(obj)
+            GuiCommon.clearAxes(obj.mapAxes);   % not plain cla(): the polar grid's lines are
+                                                 % HandleVisibility 'off' and would pile up
             %%% cla() clears CHILDREN only, not axis-limit modes -- reset
             %%% explicitly so a later draw doesn't inherit a stale CLim from
             %%% a previous log-mode draw (the gotcha AngSweepViewerGUI.
@@ -210,29 +246,28 @@ classdef IsofreqAngSweepViewerGUI < handle
             obj.mapAxes.Visible = 'on';
             obj.hCrosshair = gobjects(0);
 
+            plotRange = [];
+            if obj.isPolar()
+                plotRange = obj.polarRange();
+            end
             try
                 [hOut, ~] = Vis.plotDispersionMap(obj.sweepResult, [], obj.scaleModeDropdown.Value, ...
-                    [], obj.plotTypeDropdown.Value, obj.mapAxes);
+                    [], obj.plotTypeDropdown.Value, obj.mapAxes, plotRange);
                 obj.hMapPlot = hOut;
                 set(obj.hMapPlot, 'ButtonDownFcn', @(src, event) obj.onMapClicked(src, event));
-                obj.cMinField.Value = num2str(obj.mapAxes.CLim(1));
-                obj.cMaxField.Value = num2str(obj.mapAxes.CLim(2));
                 GuiCommon.setStatusOk(obj.statusLine, '');
+                ok = true;
             catch err
                 obj.hMapPlot = gobjects(0);
                 GuiCommon.setStatusError(obj.statusLine, err.message);
+                ok = false;
             end
-
-            set([obj.xMinField, obj.xMaxField, obj.yMinField, obj.yMaxField], ...
-                'Enable', matlab.lang.OnOffSwitchState(~obj.isPolar()));
-            obj.applyAxisRange();
         end
 
-        function applyAxisRange(obj)
-        %%% Apply the angle/kParRange/colour range fields to the map axes
-        %%% >> applyAxisRange(obj)
-        %%% In polar view only the colour range: the axes hold pol2cart X/Y, not
-        %%% (angle, kParRange).
+        function applyLimits(obj)
+        %%% The axis-limit half of the range fields: angle/kParRange limits in
+        %%% the Cartesian view (polar view crops in drawMap instead), colour in both
+        %%% >> applyLimits(obj)
             if ~obj.isPolar()
                 GuiCommon.applyFieldLimit(obj.mapAxes, 'x', obj.xMinField, obj.xMaxField);
                 GuiCommon.applyFieldLimit(obj.mapAxes, 'y', obj.yMinField, obj.yMaxField);
@@ -240,13 +275,75 @@ classdef IsofreqAngSweepViewerGUI < handle
             GuiCommon.applyFieldLimit(obj.mapAxes, 'c', obj.cMinField, obj.cMaxField);
         end
 
+        function restoreShownCrosshair(obj)
+        %%% Re-mark the last crosshair after a polar redraw, if its point is
+        %%% still among the shown samples' range
+        %%% >> restoreShownCrosshair(obj)
+            if isempty(obj.lastCrosshairAngle)
+                return
+            end
+            [angMask, kMask] = obj.shownSamples();
+            if ~any(angMask) || ~any(kMask)
+                return
+            end
+            shownAng = obj.sweepResult.angles(angMask);
+            shownK   = obj.sweepResult.kParRange(kMask);
+            if inRange(obj.lastCrosshairAngle, [min(shownAng), max(shownAng)]) && ...
+                    inRange(obj.lastCrosshairKPar, [min(shownK), max(shownK)])
+                [x, y] = obj.mapXY(obj.lastCrosshairAngle, obj.lastCrosshairKPar);
+                obj.hCrosshair = GuiCommon.markCrosshair(obj.mapAxes, obj.hCrosshair, x, y);
+            end
+        end
+    end
+
+    %%% ===================================================================
+    %%% Callbacks -- public (not Access=private): same convention every
+    %%% other viewer in this project uses, so tests can call these directly.
+    %%% ===================================================================
+    methods
+        function onGraphChanged(obj)
+        %%% Redraw the map for the currently selected scale/plot-type: the
+        %%% colour range re-defaulted from the fresh draw, the angle/kParRange
+        %%% fields kept and applied in the new view
+        %%% >> onGraphChanged(obj)
+            if obj.drawMap()
+                obj.cMinField.Value = num2str(obj.mapAxes.CLim(1));
+                obj.cMaxField.Value = num2str(obj.mapAxes.CLim(2));
+            end
+            obj.applyLimits();
+        end
+
+        function applyAxisRange(obj)
+        %%% Apply the angle/kParRange/colour range fields to the map
+        %%% >> applyAxisRange(obj)
+        %%% Cartesian view: axis limits. Polar view: the axes hold pol2cart X/Y,
+        %%% so the map is redrawn cropped to the angle/kParRange fields (the
+        %%% crosshair kept if its point is still shown); colour limits in both.
+            if obj.isPolar()
+                obj.drawMap();
+                obj.restoreShownCrosshair();
+            end
+            obj.applyLimits();
+        end
+
         function setAxisRange(obj, axisName, lims)
         %%% Set one axis range from code, as if typed into its min/max fields
         %%% >> setAxisRange(obj, axisName, lims)    e.g. setAxisRange(obj, 'y', [NaN 7])
         %%%
         %%% axisName 'x' | 'y' | 'c'; lims [lo hi], a NaN
-        %%% entry keeps that limit, [] keeps both -- see GuiCommon.setAxisRange
-            GuiCommon.setAxisRange(obj, obj.mapAxes, axisName, lims);
+        %%% entry keeps that limit, [] keeps both -- see GuiCommon.setAxisRange.
+        %%% Works in both views: 'x'/'y' are the angle/kParRange fields, applied as
+        %%% axis limits (Cartesian) or as the polar crop. A kept limit whose field
+        %%% is blank comes from the axes in the Cartesian view and from the data in
+        %%% polar view (the polar axes' limits are X/Y, not angle/kParRange).
+            limSource = obj.mapAxes;
+            if obj.isPolar()
+                limSource = struct( ...
+                    'XLim', [min(obj.sweepResult.angles), max(obj.sweepResult.angles)], ...
+                    'YLim', [min(obj.sweepResult.kParRange), max(obj.sweepResult.kParRange)], ...
+                    'CLim', obj.mapAxes.CLim);
+            end
+            GuiCommon.setAxisRange(obj, limSource, axisName, lims);
         end
 
         function onMapClicked(obj, ~, event)
@@ -257,16 +354,24 @@ classdef IsofreqAngSweepViewerGUI < handle
         %%% for IsofreqModalShapeViewerGUI to attach to.
         %%% >> onMapClicked(obj, src, event)
             pt = GuiCommon.clickPoint(obj.mapAxes, event);
+            [angMask, kMask] = obj.shownSamples();   % a cropped polar map snaps to what it shows
+            if ~any(angMask) || ~any(kMask)
+                return   % nothing drawn (the crop keeps no samples) -- nothing to select
+            end
             if obj.isPolar()
                 [th, kPos] = cart2pol(pt(1), pt(2));
                 %%% nearest angle on the circle: cart2pol returns (-180, 180]
-                [~, angNo] = min(abs(mod(obj.sweepResult.angles - rad2deg(th) + 180, 360) - 180));
+                angDist = abs(mod(obj.sweepResult.angles - rad2deg(th) + 180, 360) - 180);
             else
                 kPos = pt(2);
-                [~, angNo] = min(abs(obj.sweepResult.angles - pt(1)));
+                angDist = abs(obj.sweepResult.angles - pt(1));
             end
+            angDist(~angMask) = Inf;
+            [~, angNo] = min(angDist);
             obj.currentAngNo = angNo;   % drillDownToAngle's target if the user hits viewSingleAngleBtn next
-            [~, kIdx] = min(abs(obj.sweepResult.kParRange - kPos));
+            kDist = abs(obj.sweepResult.kParRange - kPos);
+            kDist(~kMask) = Inf;
+            [~, kIdx] = min(kDist);
             kParVal  = obj.sweepResult.kParRange(kIdx);
             angleVal = obj.sweepResult.angles(angNo);
             absGVal  = obj.sweepResult.absGMap(kIdx, angNo);
@@ -388,4 +493,16 @@ classdef IsofreqAngSweepViewerGUI < handle
             end
         end
     end
+end
+
+function tf = inRange(v, lims)
+%%% v inside lims = [lo hi], inclusive, NaN = no limit on that side, with the
+%%% round-off tolerance Vis.plotPolarHeatmap's crop uses (relative to max|v|)
+%%% >> tf = inRange(v, lims)
+    lo = lims(1);
+    hi = lims(2);
+    if isnan(lo); lo = -Inf; end
+    if isnan(hi); hi = Inf; end
+    tol = 1e-9 * max(abs(v));
+    tf = v >= lo - tol & v <= hi + tol;
 end

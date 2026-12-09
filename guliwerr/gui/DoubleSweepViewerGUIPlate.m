@@ -149,7 +149,7 @@ classdef DoubleSweepViewerGUIPlate < handle
             wavRow.ColumnWidth = {90, 160};
             wavRow.Padding = [0 0 0 0];
             uilabel(wavRow, 'Text', 'Wavevector:');
-            wavStrs = arrayfun(@(w) sprintf('%.4g', w), obj.sweepResult.wavVecs, 'UniformOutput', false);
+            wavStrs = arrayfun(@(w) GuiCommon.formatNumber(w), obj.sweepResult.wavVecs, 'UniformOutput', false);
             uidropdown(wavRow, 'Items', wavStrs, 'ItemsData', 1:numel(obj.sweepResult.wavVecs), ...
                 'Value', obj.currentWavNo, 'ValueChangedFcn', @(src,~) obj.onWavChanged(src.Value));
 
@@ -172,7 +172,7 @@ classdef DoubleSweepViewerGUIPlate < handle
             obj.switchModeBtn.Text = 'Switch to dispersion view ->';
             obj.mode = 'angular';
             GuiCommon.setStatusOk(obj.statusLine, sprintf( ...
-                'Angular map at wavevector = %.4g', obj.sweepResult.wavVecs(obj.currentWavNo)));
+                'Angular map at wavevector = %s', GuiCommon.formatNumber(obj.sweepResult.wavVecs(obj.currentWavNo))));
         end
 
         function buildDispersionContent(obj)

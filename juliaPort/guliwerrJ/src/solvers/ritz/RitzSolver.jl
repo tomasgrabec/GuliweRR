@@ -51,7 +51,7 @@
 using LinearAlgebra
 
 using ...CoreTypes: Structure, CalcParams, Material, nlay, str_basis_vec_l,
-                     basis_decomposition_2d
+                     basis_decomposition_2d, task_scratch
 
 export RitzSolver, solveConstrainedEig, realGauge, gaugeVector, isGaugeReal, phaseFix,
        REAL_GAUGE_TOL, precomp_field,
@@ -329,29 +329,43 @@ _real_gauge_blocks(K::AbstractMatrix{<:Real}, ranges, calcParams) = Matrix{Float
 `N^T K N` for a block-diagonal `K`, summed block by block with real BLAS. A complex `K` is
 split into real and imaginary parts (`N` is real), so `N^T K N` is two real sandwiches --
 the plain transpose of MATLAB's `N.'`, never a conjugation of `K`.
+
+The result and every work array are task-scratch arrays (`core/TaskScratch.jl`; the same BLAS
+calls on arrays of the same shape, so the same values bit for bit): the result is valid until
+the task's next `_sandwich` call. Its one caller, [`_project_for_solve`](@ref), passes it on to
+the eigensolve.
 """
 function _sandwich(N::AbstractMatrix{Float64}, K::AbstractMatrix{Float64}, ranges)
     m = size(N, 2)
-    out = zeros(Float64, m, m)
+    out = fill!(task_scratch(:sandwich_out, Float64, m, m), 0.0)
     for r in ranges
         whole = r == axes(N, 1)          # one layer: the block is the whole matrix, no copies
-        Nb = whole ? N : N[r, :]
-        KN = (whole ? K : K[r, r]) * Nb
+        nb = length(r)
+        Nb = whole ? N : copyto!(task_scratch(:sandwich_Nb, Float64, nb, m), view(N, r, :))
+        Kb = whole ? K : copyto!(task_scratch(:sandwich_Kb, Float64, nb, nb), view(K, r, r))
+        KN = mul!(task_scratch(:sandwich_KN, Float64, nb, m), Kb, Nb)
         mul!(out, transpose(Nb), KN, 1.0, 1.0)
     end
     return out
 end
 function _sandwich(N::AbstractMatrix{Float64}, K::AbstractMatrix{ComplexF64}, ranges)
     m  = size(N, 2)
-    re = zeros(Float64, m, m)
-    ii = zeros(Float64, m, m)
+    re = fill!(task_scratch(:sandwich_re, Float64, m, m), 0.0)
+    ii = fill!(task_scratch(:sandwich_ii, Float64, m, m), 0.0)
     for r in ranges
-        Nb = r == axes(N, 1) ? N : N[r, :]
+        nb = length(r)
+        Nb = r == axes(N, 1) ? N : copyto!(task_scratch(:sandwich_Nb, Float64, nb, m), view(N, r, :))
         Kb = view(K, r, r)
-        mul!(re, transpose(Nb), real.(Kb) * Nb, 1.0, 1.0)
-        mul!(ii, transpose(Nb), imag.(Kb) * Nb, 1.0, 1.0)
+        Kp = task_scratch(:sandwich_Kb, Float64, nb, nb)
+        KN = task_scratch(:sandwich_KN, Float64, nb, m)
+        Kp .= real.(Kb)
+        mul!(re, transpose(Nb), mul!(KN, Kp, Nb), 1.0, 1.0)
+        Kp .= imag.(Kb)
+        mul!(ii, transpose(Nb), mul!(KN, Kp, Nb), 1.0, 1.0)
     end
-    return complex.(re, ii)
+    out = task_scratch(:sandwich_outC, ComplexF64, m, m)
+    out .= complex.(re, ii)
+    return out
 end
 
 """
@@ -361,6 +375,10 @@ The hot-path projection used by the subclasses' `calc`: `K_con` in the real gaug
 applies (`Matrix{Float64}`, `gauge = d`), else complex (`gauge = nothing`); `M_con` is
 `nothing` for a single layer (M = I exactly, see the file header), else `N^T M N` --
 taken from `sp` ([`ritzStructurePrecompute`](@ref)) when it matches.
+
+A constrained `K_con` is a task-scratch array ([`_sandwich`](@ref), `core/TaskScratch.jl`):
+it is valid until the task's next projection, so the caller hands it straight to the
+eigensolve (which only reads it) and never keeps it.
 """
 function _project_for_solve(s::RitzSolver, gm::GammaMatrix, sp = nothing)
     cps    = s.structure.calcParams
@@ -590,6 +608,13 @@ Sorted eigenpairs of `K_con a = omega^2 M_con a` on the Hermitian path. Port of
 - `cholM` -- with `lowest`: the upper Cholesky factor of the symmetrised `M_con`
   (`ritzStruct.M_conU` of a wavelength-sweep precompute), so a sweep factorises it once.
 
+LAPACK drivers on the standard path: the full spectrum of a **real** `K_con` (the real gauge;
+inversion pass 1, half-space sweeps with `nMaxModes >= n`) by divide and conquer (`dsyevd`,
+`alg = DivideAndConquer()`): 1.3-1.4x faster than the default MRRR `dsyevr` with Accelerate,
+level with OpenBLAS on the M4 Pro, 1.3-1.9x with MKL; its workspace adds
+~2 n^2 Float64 per call. Complex full spectra stay on `zheevr` (the faster driver there), index
+ranges (`nev`) on `?syevr`. MATLAB's `eig` is unaffected (round-off level).
+
 Returns `eigVals::Vector{Float64}` ascending and `V` (`Matrix{Float64}` for a real `K_con`,
 `Matrix{ComplexF64}` otherwise), M-orthonormal (`V' M V = I`). Each column's phase (sign,
 for real `V`) is the solver's choice; see [`phaseFix`](@ref).
@@ -599,25 +624,33 @@ function solveConstrainedEig(K_con::AbstractMatrix{T}, M_con = nothing;
                               lowest::Bool = false,
                               cholM = nothing) where {T<:Union{Float64,ComplexF64}}
     n  = size(K_con, 1)
-    Kh = Matrix{T}(undef, n, n)
+    useStandard = M_con === nothing || isempty(M_con) || _near_identity(M_con)
+    sub = lowest && nev !== nothing && nev < n
+    # the symmetrised copy is LAPACK's input and is destroyed; only the dsyevd path returns
+    # it as the eigenvectors, everywhere else it is a task-scratch array (core/TaskScratch.jl)
+    realFull = useStandard && !sub && !(nev !== nothing && nev < n) && T <: Real
+    Kh = realFull ? Matrix{T}(undef, n, n) : task_scratch(:solveConstrainedEig_Kh, T, n, n)
     @inbounds for j in 1:n, i in 1:n
         Kh[i, j] = (K_con[i, j] + conj(K_con[j, i])) / 2
     end
-    useStandard = M_con === nothing || isempty(M_con) || _near_identity(M_con)
-    sub = lowest && nev !== nothing && nev < n
     if useStandard && sub
         λ, V = LinearAlgebra.LAPACK.syevr!('V', 'I', 'U', Kh, 0.0, 0.0, 1, Int(nev),
                                            2 * floatmin(Float64))
     elseif useStandard
         if nev !== nothing && nev < n
             F = eigen!(Hermitian(Kh), 1:Int(nev))
+        elseif T <: Real
+            # full real spectrum: divide and conquer (dsyevd), see the docstring; the same
+            # LAPACK call as eigen!(Hermitian(Kh); alg = DivideAndConquer()), its work arrays
+            # from task scratch
+            F = _syevd_scratch!(Kh)
         else
             F = eigen!(Hermitian(Kh))
         end
         λ = F.values::Vector{Float64}
         V = F.vectors::Matrix{T}
     else
-        Ms = Matrix{Float64}(undef, n, n)
+        Ms = task_scratch(:solveConstrainedEig_Ms, Float64, n, n)
         @inbounds for j in 1:n, i in 1:n
             Ms[i, j] = real(M_con[i, j] + M_con[j, i]) / 2
         end
@@ -633,7 +666,7 @@ function solveConstrainedEig(K_con::AbstractMatrix{T}, M_con = nothing;
         end
         # renormalise so a^H M a = 1 (the Cholesky path already does; guards the QZ fallback)
         # (real BLAS on the real/imaginary parts: `Ms * V` real x complex is a generic matmul)
-        MV = T <: Real ? Ms * V : complex.(Ms * real.(V), Ms * imag.(V))
+        MV = _mass_times_scratch(Ms, V)
         @inbounds for j in axes(V, 2)
             s = 0.0
             for i in axes(V, 1)
@@ -651,6 +684,58 @@ function solveConstrainedEig(K_con::AbstractMatrix{T}, M_con = nothing;
         V = V[:, ord]
     end
     return λ, V
+end
+
+"`Ms * V` (real BLAS on the real and imaginary parts for a complex `V`) into task scratch."
+function _mass_times_scratch(Ms::Matrix{Float64}, V::Matrix{Float64})
+    return mul!(task_scratch(:massTimes_MV, Float64, size(Ms, 1), size(V, 2)), Ms, V)
+end
+function _mass_times_scratch(Ms::Matrix{Float64}, V::Matrix{ComplexF64})
+    nr, nc = size(Ms, 1), size(V, 2)
+    P  = task_scratch(:massTimes_P, Float64, size(V)...)
+    Mr = task_scratch(:massTimes_Mr, Float64, nr, nc)
+    Mi = task_scratch(:massTimes_Mi, Float64, nr, nc)
+    P .= real.(V)
+    mul!(Mr, Ms, P)
+    P .= imag.(V)
+    mul!(Mi, Ms, P)
+    MV = task_scratch(:massTimes_MV, ComplexF64, nr, nc)
+    MV .= complex.(Mr, Mi)
+    return MV
+end
+
+"""
+    _syevd_scratch!(A::Matrix{Float64}) -> (values = W, vectors = A)
+
+LAPACK `dsyevd` ('V', upper) on `A` in place, exactly as LinearAlgebra's
+`LAPACK.syevd!('V', 'U', A)` (workspace query, then the call with the queried sizes), but
+with the `work`/`iwork` arrays (~2 n^2 + 6 n doubles) from task scratch instead of fresh
+vectors. Same result bit for bit; `A` comes back as the eigenvectors.
+"""
+function _syevd_scratch!(A::Matrix{Float64})
+    BI = LinearAlgebra.BlasInt
+    n  = LinearAlgebra.checksquare(A)
+    LinearAlgebra.LAPACK.chkuplofinite(A, 'U')
+    W  = Vector{Float64}(undef, n)
+    info = Ref{BI}()
+    wq = Ref{Float64}(0.0); iq = Ref{BI}(0)
+    _dsyevd_call!(A, n, W, wq, BI(-1), iq, BI(-1), info)
+    LinearAlgebra.LAPACK.chklapackerror(info[])
+    lwork = BI(real(wq[])); liwork = iq[]
+    work  = task_scratch(:syevd_work, Float64, Int(lwork))
+    iwork = task_scratch(:syevd_iwork, BI, Int(liwork))
+    _dsyevd_call!(A, n, W, work, lwork, iwork, liwork, info)
+    LinearAlgebra.LAPACK.chklapackerror(info[])
+    return (values = W, vectors = A)
+end
+function _dsyevd_call!(A, n, W, work, lwork, iwork, liwork, info)
+    ccall((LinearAlgebra.BLAS.@blasfunc(dsyevd_), LinearAlgebra.libblastrampoline), Cvoid,
+          (Ref{UInt8}, Ref{UInt8}, Ref{LinearAlgebra.BlasInt}, Ptr{Float64},
+           Ref{LinearAlgebra.BlasInt}, Ptr{Float64}, Ptr{Float64}, Ref{LinearAlgebra.BlasInt},
+           Ptr{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt},
+           Clong, Clong),
+          'V', 'U', n, A, max(1, stride(A, 2)), W, work, lwork, iwork, liwork, info, 1, 1)
+    return nothing
 end
 
 """
@@ -671,13 +756,25 @@ function _generalised_hermitian_eig(Kh::Matrix{Float64}, Ms::Matrix{Float64})
     return F.values, F.vectors
 end
 function _generalised_hermitian_eig(Kh::Matrix{ComplexF64}, Ms::Matrix{Float64})
-    U  = cholesky!(Hermitian(copy(Ms))).U            # real; PosDefException if not SPD
-    C  = _zhegst_upper!(Kh, Matrix{ComplexF64}(U))   # Kh is overwritten (caller's scratch)
+    # work copies in task scratch (core/TaskScratch.jl); the same LAPACK/BLAS calls as on
+    # fresh copies, so the same values; only the eigenpairs are fresh
+    n  = size(Ms, 1)
+    Mc = copyto!(task_scratch(:genHermEig_Mc, Float64, n, n), Ms)
+    U  = cholesky!(Hermitian(Mc)).U                  # real; PosDefException if not SPD
+    UC = task_scratch(:genHermEig_UC, ComplexF64, n, n)
+    UC .= U
+    C  = _zhegst_upper!(Kh, UC)                      # Kh is overwritten (caller's scratch)
     F  = eigen!(Hermitian(C, :U))
     W  = F.vectors
-    Ut = UpperTriangular(Matrix(U))
-    Vr = ldiv!(Ut, real.(W))
-    Vi = ldiv!(Ut, imag.(W))
+    Um = task_scratch(:genHermEig_Um, Float64, n, n)
+    Um .= U
+    Ut = UpperTriangular(Um)
+    Vr = task_scratch(:genHermEig_Vr, Float64, size(W)...)
+    Vi = task_scratch(:genHermEig_Vi, Float64, size(W)...)
+    Vr .= real.(W)
+    Vi .= imag.(W)
+    ldiv!(Ut, Vr)
+    ldiv!(Ut, Vi)
     return F.values, complex.(Vr, Vi)
 end
 
@@ -811,17 +908,57 @@ function _full_eigvecs(N::AbstractMatrix{Float64}, A::AbstractMatrix{ComplexF64}
 end
 
 """
+    _full_eigvecs_scratch(N, A, slot::Symbol) -> Matrix{ComplexF64}
+
+[`_full_eigvecs`](@ref)`(N, A)` written into the task-scratch array `slot` (same BLAS
+products into task-scratch work arrays, same values bit for bit). Overwritten by the task's
+next call with the same `slot`: for callers that use `U` locally and drop it.
+"""
+function _full_eigvecs_scratch(N::AbstractMatrix{Float64}, A::AbstractMatrix{ComplexF64},
+                               slot::Symbol)
+    U = task_scratch(slot, ComplexF64, size(N, 1), size(A, 2))
+    if _is_unconstrained(N)
+        copyto!(U, A)
+        return U
+    end
+    Ar  = task_scratch(:fullEigvecs_Ar, Float64, size(A)...)
+    NAr = task_scratch(:fullEigvecs_NAr, Float64, size(N, 1), size(A, 2))
+    NAi = task_scratch(:fullEigvecs_NAi, Float64, size(N, 1), size(A, 2))
+    Ar .= real.(A)
+    mul!(NAr, N, Ar)
+    Ar .= imag.(A)
+    mul!(NAi, N, Ar)
+    U .= complex.(NAr, NAi)
+    return U
+end
+
+"""
     _block_quotients(U, Kfull, ranges) -> Matrix{Float64}  (nLay x nModes)
 
 `q[il, m] = real(U_b[:, m]^H K_b U_b[:, m])` per layer block `b` of a block-diagonal `K`.
+Block copies and the product `K_b U_b` go into task-scratch arrays (the same BLAS call as
+`K[r, r] * U[r, :]`); only `q` is fresh.
 """
 function _block_quotients(U::AbstractMatrix{ComplexF64}, K::AbstractMatrix, ranges)
     nM = size(U, 2)
     q  = zeros(Float64, length(ranges), nM)
+    TK = promote_type(eltype(K), ComplexF64)
     for (il, r) in pairs(ranges)
         whole = r == axes(U, 1)          # one layer: no block copies
-        Ub = whole ? U : U[r, :]
-        KU = (whole ? K : K[r, r]) * Ub
+        nb = length(r)
+        Ub = if whole
+            U
+        else
+            Ubs = task_scratch(:blockQuotients_Ub, ComplexF64, nb, nM)
+            copyto!(Ubs, view(U, r, :))
+        end
+        Kb = if whole
+            K
+        else
+            Kbs = task_scratch(:blockQuotients_Kb, eltype(K), nb, nb)
+            copyto!(Kbs, view(K, r, r))
+        end
+        KU = mul!(task_scratch(:blockQuotients_KU, TK, nb, nM), Kb, Ub)
         @inbounds for m in 1:nM
             acc = 0.0
             for i in axes(Ub, 1)
@@ -862,7 +999,8 @@ function calcGroupVelocity(s::RitzSolver, gm::GammaMatrix, substrateOnlyInsens::
     nM     = s.nCompModes
     cps    = s.structure.calcParams
     ranges = _layer_ranges(cps)
-    U      = _full_eigvecs(s.nullConstrMat, view(s.eigVecs_con, :, 1:nM))
+    U      = _full_eigvecs_scratch(s.nullConstrMat, view(s.eigVecs_con, :, 1:nM),
+                                   :calcGroupVelocity_U)          # task scratch, local only
     q      = _block_quotients(U, gm.dGammaDMatAll, ranges)
     v      = s.vels[1:nM]
     c      = 8 * π^2
@@ -942,20 +1080,57 @@ When every layer has a 2-fold axis along the surface normal (the real gauge appl
 in-plane components come out real and SIGNED and u3 as `im` x real; otherwise u1, u2, u3
 carry genuine relative phases. Callers needing a magnitude apply `abs`. `dscrtSize = 0.01`
 reuses each layer's precomputed `polyLeg`.
+
+The work arrays come from the task's scratch (`task_scratch`, `core/TaskScratch.jl`); only
+the returned array is fresh. Internal callers that read the result and drop it at once use
+[`_calcDisplacement_scratch`](@ref), which writes into a task-scratch array instead.
 """
 function calcDisplacement(s::RitzSolver, lastModeNo::Union{Integer,Nothing} = nothing,
                            dscrtSize::Real = 0.01)
     lm = lastModeNo === nothing ? s.nCompModes : Int(lastModeNo)
     displSize = round(Int, 2 / dscrtSize, RoundNearestTiesAway) + 1   # MATLAB round
+    displDir = Array{ComplexF64}(undef, displSize * length(s.structure.calcParams), lm, 3)
+    return _calc_displacement!(displDir, s, lm, dscrtSize)
+end
+
+"""
+    _calcDisplacement_scratch(s::RitzSolver, lastModeNo, slot::Symbol) -> Array{ComplexF64,3}
+
+[`calcDisplacement`](@ref)`(s, lastModeNo)` (default `dscrtSize`) written into the task
+scratch array `slot`: no allocation after a task's first call. The result is overwritten by
+the task's next call with the same `slot` -- read it and drop it, never keep or return it
+(`RitzScore.modeProfiles`, `ModeClassification.appendLimiting`). Same values bit for bit.
+"""
+function _calcDisplacement_scratch(s::RitzSolver, lastModeNo::Integer, slot::Symbol)
+    lm = Int(lastModeNo)
+    displSize = round(Int, 2 / 0.01, RoundNearestTiesAway) + 1        # as calcDisplacement
+    displDir = task_scratch(slot, ComplexF64, displSize * length(s.structure.calcParams), lm, 3)
+    return _calc_displacement!(displDir, s, lm, 0.01)
+end
+
+function _calc_displacement!(displDir::Array{ComplexF64,3}, s::RitzSolver, lm::Int,
+                             dscrtSize::Real)
     cps = s.structure.calcParams
     nL  = length(cps)
 
     # full-basis eigenvectors N * A as real and imaginary parts (what _full_eigvecs computes,
-    # without the complex copy), phase-fixed in place with Base's complex product formula
+    # without the complex copy), phase-fixed in place with Base's complex product formula;
+    # the same BLAS products as `N * real.(A)`, into task-scratch arrays
     N  = s.nullConstrMat
     A  = view(s.eigVecs_con, :, 1:lm)
-    Er = _is_unconstrained(N) ? real.(A) : N * real.(A)
-    Ei = _is_unconstrained(N) ? imag.(A) : N * imag.(A)
+    nB = size(N, 1)
+    Er = task_scratch(:calcDisplacement_Er, Float64, nB, lm)
+    Ei = task_scratch(:calcDisplacement_Ei, Float64, nB, lm)
+    if _is_unconstrained(N)
+        Er .= real.(A)
+        Ei .= imag.(A)
+    else
+        Ar = task_scratch(:calcDisplacement_Ar, Float64, size(A)...)
+        Ar .= real.(A)
+        mul!(Er, N, Ar)
+        Ar .= imag.(A)
+        mul!(Ei, N, Ar)
+    end
     ph = _phase_fix((i, m) -> complex(Er[i, m], Ei[i, m]), size(Er, 1), lm, cps)
     @inbounds for m in 1:lm
         pr = real(ph[m]); pim = imag(ph[m])
@@ -966,7 +1141,6 @@ function calcDisplacement(s::RitzSolver, lastModeNo::Union{Integer,Nothing} = no
         end
     end
 
-    displDir = zeros(ComplexF64, displSize * nL, lm, 3)
     row0 = 0
     bVL_prev = 0
     for ilay in 1:nL
@@ -974,8 +1148,8 @@ function calcDisplacement(s::RitzSolver, lastModeNo::Union{Integer,Nothing} = no
         pLeg = dscrtSize == 0.01 ? cp.polyLeg : basis_decomposition_2d(cp.legOrder, dscrtSize)
         nP   = size(pLeg, 2)
         legO = cp.legOrder
-        Pr   = Matrix{Float64}(undef, nP, lm)
-        Pim  = Matrix{Float64}(undef, nP, lm)
+        Pr   = task_scratch(:calcDisplacement_Pr, Float64, nP, lm)
+        Pim  = task_scratch(:calcDisplacement_Pim, Float64, nP, lm)
         for iDir in 1:3
             rows = (bVL_prev + (iDir - 1) * legO + 1):(bVL_prev + iDir * legO)
             mul!(Pr, transpose(pLeg), view(Er, rows, :))
@@ -987,6 +1161,8 @@ function calcDisplacement(s::RitzSolver, lastModeNo::Union{Integer,Nothing} = no
         row0 += nP
         bVL_prev += cp.basisVecL
     end
+    # rows no layer wrote stay zero, as in a zero-initialised array (none at the default size)
+    row0 < size(displDir, 1) && fill!(view(displDir, (row0 + 1):size(displDir, 1), :, :), 0)
     return displDir
 end
 
@@ -1039,7 +1215,8 @@ function angleSlope(s::RitzSolver, modeNos, dKdC_cell = nothing)
     cM = RedElastCellFor(s.structure, s.angle - h)
     cps    = s.structure.calcParams
     ranges = _layer_ranges(cps)
-    U  = _full_eigvecs(s.nullConstrMat, view(s.eigVecs_con, :, modes))
+    U  = _full_eigvecs_scratch(s.nullConstrMat, view(s.eigVecs_con, :, modes),
+                               :angleSlope_U)                     # task scratch, local only
     acc = zeros(Float64, length(modes))
     for (il, r) in pairs(ranges)
         bVL = cps[il].basisVecL

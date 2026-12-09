@@ -58,11 +58,41 @@ Default limiting-absorption damping: the whole solve runs at complex
 """
 const LIMITING_ABSORPTION_ETA = 3e-4
 
+"""
+Below this `eta`, `GreenSolver.calc` warns (`GreenSolver:calc:tinyEta`, once per session): at
+(within ~1e-8 relative of) a bulk velocity along the surface where the two shear waves are
+degenerate (k3 -> 0, e.g. cubic [100] at sqrt(c44/rho)) the sextic's low-order coefficients
+(~eta^2) are differences of O(1e6) terms and fall below rounding, so the small k3 roots are
+noise and G there may be off by ~1e-4, or NaN.
+`calc.m` `TINY_ETA_WARN_THRESH`; docs/reference/architecture/green.md, "Conditioning".
+"""
+const TINY_ETA_WARN_THRESH = 1e-7
+
+"""
+Below this `eta`, `calc` checks the polarisations entering B for a parallel pair
+(`_repair_parallel_polarisations!`); at or above it the check is skipped. The repair is needed
+only where the small k3 roots at a degenerate shear velocity are rounding noise, which sets in
+at eta ~1e-8 (measured on Cu, Ni, Al and W (001) along [100]: never at eta >= 3e-8), so 1e-5
+leaves a margin of > 300 and the default eta (3e-4) costs nothing. `calc.m` `REPAIR_ETA_THRESH`.
+"""
+const REPAIR_ETA_THRESH = 1e-5
+
 """Coarse angular scan step [deg] for the near-isotropy screen. `calc.m`."""
 const NEAR_ISO_ANGLE_STEP = 15.0
 
 """`(fastest shear / slowest shear)^2` threshold below which a layer is treated as isotropic. `calc.m`."""
 const NEAR_ISO_WARN_THRESH = 1.01
+
+"""
+Smallest `anisoRatio - 1` at which a layer flagged isotropic (`NEAR_ISO_WARN_THRESH`) still
+takes the warm-started Aberth roots (Julia-only; MATLAB uses `roots` everywhere). Below it the
+two shear roots are (nearly) double and the warm start falls back to `matlab_roots` at almost
+every velocity (measured on a Pt-like cubic layer, c44 scaled by 1 + eps: fallbacks 100 % for
+eps <= 1e-6, 85 % at 1e-5, 29 % at 1e-4, 0 from 9.5e-4 on; Aberth 0.66x the speed at 1e-5,
+1.24x at 1e-4, 2.7-3.0x from 1e-3). Exactly isotropic layers (ratio 1) therefore keep the
+companion-matrix roots at every velocity, as before.
+"""
+const ISO_ABERTH_MIN_ANISO = 1e-4
 
 # -----------------------------------------------------------------------------------------
 # Small shared helpers -- calc.m's kVecCols / outerCols
@@ -121,18 +151,19 @@ _stored_aniso_ratio(ec) = hasproperty(ec, :shearAnisotropyRatio) ?
     Float64(getproperty(ec, :shearAnisotropyRatio)) : NaN
 
 """
-    green_layer_setup(structure, angle) -> (elTen, density, isIsotropic)
+    green_layer_setup(structure, angle) -> (elTen, density, isIsotropic, anisoRatio)
 
 Rotated elastic tensors, densities and per-layer near-isotropy flags in GreenSolver's
 **internal** layer order (`iLay = 1` = surface, `iLay = nLay` = substrate; the reverse of
 `Structure`'s). Each tensor is in the standard frame (`x1` = propagation, `x3` = surface
 normal) rotated in-plane to `angle`.
 
-`isIsotropic[iLay]`: the layer's shear anisotropy ratio is below `NEAR_ISO_WARN_THRESH`.
-The ratio is the stored `ElastConsts.shearAnisotropyRatio` when finite (exact for isotropic
-and cubic constants), otherwise a `NEAR_ISO_ANGLE_STEP` scan of the rotated tensor --
-`calc.m`. The notice is logged once per session (`maxlog = 1`), the analogue of
-MATLAB's warning-state dedup.
+`isIsotropic[iLay]`: the layer's shear anisotropy ratio `anisoRatio[iLay]` is below
+`NEAR_ISO_WARN_THRESH`. The ratio is the stored `ElastConsts.shearAnisotropyRatio` when finite
+(exact for isotropic and cubic constants), otherwise a `NEAR_ISO_ANGLE_STEP` scan of the
+rotated tensor -- `calc.m`. The notice is logged once per session (`maxlog = 1`), the
+analogue of MATLAB's warning-state dedup. `anisoRatio` (Julia-only) lets the kernel tell a
+near-isotropic layer from an exactly isotropic one (`ISO_ABERTH_MIN_ANISO`).
 """
 function green_layer_setup(structure::Structure, angle::Real)
     nLay = nlay(structure)
@@ -142,6 +173,7 @@ function green_layer_setup(structure::Structure, angle::Real)
     elTen = Vector{Array{Float64,4}}(undef, nLay)
     density = Vector{Float64}(undef, nLay)
     isIsotropic = Vector{Bool}(undef, nLay)
+    ratios = Vector{Float64}(undef, nLay)
     for iLay in 1:nLay
         vIdx = nLay - iLay + 1                 # index into structure.mater (reversed)
         mat0 = structure.mater[vIdx]
@@ -151,6 +183,7 @@ function green_layer_setup(structure::Structure, angle::Real)
 
         anisoRatio = _stored_aniso_ratio(mat0.elConsts)
         isfinite(anisoRatio) || (anisoRatio = calc_anisotropy_ratio(elTen[iLay], NEAR_ISO_ANGLE_STEP))
+        ratios[iLay] = anisoRatio
         isIsotropic[iLay] = anisoRatio < NEAR_ISO_WARN_THRESH
         if isIsotropic[iLay]
             @warn string("GreenSolver:calc:nearIsotropic -- Layer $iLay/$nLay (internal order, ",
@@ -160,7 +193,7 @@ function green_layer_setup(structure::Structure, angle::Real)
                          "branch instead of eigen(). Shown once per session.") maxlog = 1
         end
     end
-    return elTen, density, isIsotropic
+    return elTen, density, isIsotropic, ratios
 end
 
 # -----------------------------------------------------------------------------------------
@@ -216,7 +249,12 @@ Everything the per-point kernel needs about one layer, built once per `calc` cal
 * traction of a partial wave `T[l] = sum_p (Ct1[l, p] + k3*Ct3[l, p]) * U[p] / omega`
   (`Ct1 = C[3,l,p,1]`, `Ct3 = C[3,l,p,3]`) -- `calcTractionCols` with the slowness
   `[1, 0, k3]/omega` written out;
-* `DetW`, the 7x4 sextic coefficient table.
+* `DetW`, the 7x4 sextic coefficient table;
+* `warmRoots`: whether the per-point kernel may warm-start the sextic roots by Aberth
+  iteration -- every anisotropic layer, and a layer flagged isotropic whose
+  `anisoRatio - 1 >= ISO_ABERTH_MIN_ANISO` (near-isotropic, e.g. a Voigt-averaged Pt cap with
+  ratio 1.00095); an exactly or almost exactly isotropic layer (double shear roots) takes
+  `matlab_roots` at every velocity.
 """
 struct GreenLayer
     DetW::Matrix{ComplexF64}
@@ -228,16 +266,25 @@ struct GreenLayer
     elTen::Array{Float64,4}
     rho::Float64
     isIsotropic::Bool
+    warmRoots::Bool
 end
 
-function GreenLayer(elTen::Array{Float64,4}, rho::Real, isIsotropic::Bool)
+"""
+    GreenLayer(elTen, rho, isIsotropic, anisoRatio = NaN)
+
+`anisoRatio` decides `warmRoots` for a layer flagged isotropic (see the struct); unknown
+(`NaN`) keeps such a layer on `matlab_roots`.
+"""
+function GreenLayer(elTen::Array{Float64,4}, rho::Real, isIsotropic::Bool,
+                    anisoRatio::Real = NaN)
     A0 = [elTen[l, 1, j, 1] for l in 1:3, j in 1:3]
     A1 = [elTen[l, 1, j, 3] + elTen[l, 3, j, 1] for l in 1:3, j in 1:3]
     A2 = [elTen[l, 3, j, 3] for l in 1:3, j in 1:3]
     Ct1 = [elTen[3, l, p, 1] for l in 1:3, p in 1:3]
     Ct3 = [elTen[3, l, p, 3] for l in 1:3, p in 1:3]
     DetW = calc_detw_by_christoffel(elTen, rho, 1.0, 0.0)
-    return GreenLayer(DetW, A0, A1, A2, Ct1, Ct3, elTen, Float64(rho), isIsotropic)
+    warmRoots = !isIsotropic || anisoRatio - 1 >= ISO_ABERTH_MIN_ANISO   # NaN -> false
+    return GreenLayer(DetW, A0, A1, A2, Ct1, Ct3, elTen, Float64(rho), isIsotropic, warmRoots)
 end
 
 """
@@ -246,8 +293,8 @@ end
 Per-layer kernel data in internal (surface-first) order; see [`green_layer_setup`](@ref).
 """
 function green_layers(structure::Structure, angle::Real)
-    elTen, density, isIso = green_layer_setup(structure, angle)
-    return [GreenLayer(elTen[i], density[i], isIso[i]) for i in eachindex(density)]
+    elTen, density, isIso, ratio = green_layer_setup(structure, angle)
+    return [GreenLayer(elTen[i], density[i], isIso[i], ratio[i]) for i in eachindex(density)]
 end
 
 """
@@ -282,7 +329,7 @@ end
 Refine the six roots `z` of the sextic `c` (descending coefficients) in place by
 Aberth-Ehrlich iteration (Gauss-Seidel form). `z` must hold six distinct starting values --
 here the previous velocity's roots, which are within one axis step of the new ones, so 2-4
-iterations reach full precision. Stops once every relative correction is below `1e-12` and
+iterations reach full precision, or at a cold start [`_aberth_cold_start!`](@ref)'s circle. Stops once every relative correction is below `1e-12` and
 then applies one more polishing sweep (the cubic convergence takes that to rounding level).
 Returns `false` -- leaving `z` unusable -- if it does not converge, or meets a coincident
 pair or a non-finite correction; the caller then falls back to `matlab_roots`.
@@ -318,6 +365,28 @@ function _aberth!(z::AbstractVector{ComplexF64}, c::AbstractVector{ComplexF64};
         maxrel < 1e-12 && (converged = true)
     end
     return false
+end
+
+"Iteration cap of a cold-started [`_aberth!`](@ref) (fixed start values, see [`_aberth_cold_start!`](@ref))."
+const ABERTH_COLD_MAXIT = 100
+
+"""
+    _aberth_cold_start!(z, c) -> z
+
+Fixed starting values for a cold [`_aberth!`](@ref) (no previous velocity): six points on the
+circle of radius `|c[7] / c[1]|^(1/6)` (the geometric mean of the root moduli), at angles
+`2pi (k - 1)/6 + 0.4` -- the offset keeps them off any symmetry of the coefficients. Replaces the
+companion-matrix eigensolve (`matlab_roots`, LAPACK `zgeevx`) at a chunk's first velocity:
+allocation-free and no LAPACK call (Accelerate's `zgeevx` allocates on the macOS heap and
+serialises threads on its lock). `matlab_roots` stays the fallback when the iteration fails.
+"""
+function _aberth_cold_start!(z::AbstractVector{ComplexF64}, c::AbstractVector{ComplexF64})
+    rho = abs(c[7] / c[1])^(1 / 6)
+    (isfinite(rho) && rho > 0) || (rho = 1.0)
+    @inbounds for k in 1:6
+        z[k] = rho * cis(2pi * (k - 1) / 6 + 0.4)
+    end
+    return z
 end
 
 "Stable insertion sort of `k3` (and the companion permutation `perm`) by `(real, imag)`."
@@ -548,7 +617,8 @@ LayerPointBuffers() = LayerPointBuffers(zeros(ComplexF64, 7), zeros(ComplexF64, 
 
 One layer at one velocity: roots, canonical order, degeneracy record and the
 polarisations of the waves selected by `need(k3, n)` (all six where the column has a
-degenerate pair). `warm`: `b.z` holds the previous velocity's roots. Returns whether the
+degenerate pair). `warm`: `b.z` holds the previous velocity's roots; otherwise (`warmRoots`
+layers) Aberth starts from [`_aberth_cold_start!`](@ref). Returns whether the
 column is degenerate. Errors `GreenSolver:calc:rootCount` like `calc.m` if the sextic
 degenerates (vanishing leading/trailing coefficient).
 """
@@ -557,7 +627,15 @@ function _layer_point!(b::LayerPointBuffers, L::GreenLayer, w::ComplexF64,
                        v::Real = NaN, iLay::Int = 1) where {F}
     c, z, k3 = b.c, b.z, b.k3
     _sextic_coeffs!(c, L.DetW, w)
-    ok = warm && !L.isIsotropic && !iszero(c[1]) && !iszero(c[7]) && _aberth!(z, c)
+    ok = false
+    if L.warmRoots && !iszero(c[1]) && !iszero(c[7])
+        if warm
+            ok = _aberth!(z, c)
+        else
+            _aberth_cold_start!(z, c)
+            ok = _aberth!(z, c; maxit = ABERTH_COLD_MAXIT)
+        end
+    end
     if !ok
         r = matlab_roots(c)
         length(r) == 6 || error(
@@ -736,8 +814,8 @@ function green_sextic_prepass(structure::Structure, angle::Real,
                                eta::Real = LIMITING_ABSORPTION_ETA)
     (all(isfinite, velRange) && all(>(0), velRange)) || throw(ArgumentError(
         "GreenSolver.calc: velRange must be finite and positive"))
-    elTen, density, isIso = green_layer_setup(structure, angle)
-    layers = [GreenLayer(elTen[i], density[i], isIso[i]) for i in eachindex(density)]
+    elTen, density, isIso, ratio = green_layer_setup(structure, angle)
+    layers = [GreenLayer(elTen[i], density[i], isIso[i], ratio[i]) for i in eachindex(density)]
     vel = Float64.(collect(velRange))
     nV = length(vel)
     nLay = length(layers)

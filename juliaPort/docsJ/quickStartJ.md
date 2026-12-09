@@ -35,6 +35,8 @@ julia --project=juliaPort/guliwerrJ -t auto
 
 and run `using GuliwerrJ` at the REPL. `-t auto` starts Julia with a thread pool sized to your
 machine — **do this every time**; see `pitfallsJ.md` jNUM5 for what happens if you forget it.
+If other runs already share the machine, give `-t` the free cores rather than `auto`
+(`largeCalculationsJ.md` §7).
 
 **Using GuliwerrJ from somewhere else** (a calculation script that lives outside the package,
 the equivalent of a MATLAB script that just needs `guliwerr/` on the path): add it to your own
@@ -54,17 +56,38 @@ that, `using GuliwerrJ` works from any script started with
 
 **BLAS/LAPACK backend.** On macOS (13.4 or later) `using GuliwerrJ` switches Julia's linear
 algebra from OpenBLAS to Apple's Accelerate framework — a Ritz step ran 1.4–2.7× faster
-on the Apple-silicon machine it was measured on. Every other platform keeps OpenBLAS. `blasBackend()` reports which one is active
-(`:accelerate` or `:openblas`). To compare against OpenBLAS on a Mac, set the environment
-variable before Julia loads the package:
+on the Apple-silicon machine it was measured on. On an Intel CPU (Linux, Windows) it switches to
+Intel MKL when MKL.jl is installed in your environment (below). Everything else keeps OpenBLAS.
+`blasBackend()` reports which one is active (`:accelerate`, `:mkl` or `:openblas`). To compare
+against OpenBLAS, set the environment variable before Julia loads the package:
 
 ```
 GULIWERRJ_BLAS=openblas julia --project=juliaPort/guliwerrJ -t auto
 ```
 
-The two backends agree to round-off, not bitwise (eigenvalues ~1e-11 relative), so a result
+The backends agree to round-off, not bitwise (eigenvalues ~1e-11 relative), so a result
 computed on a Mac and one computed on Linux, or with the opt-out, differ in the last digits.
 See `matlabVsJuliaJ.md` §3.4.
+
+**MKL on Intel machines (optional).** On Intel CPUs MKL is a few per cent to about a third faster
+than OpenBLAS, depending on the workload and machine: most on one core, less in parallel
+(`pitfallsJ.md` jNUM8). It is a large download (~0.5 GB),
+so GuliwerrJ does not install it: add it once to the environment you run your scripts from,
+
+```
+julia --project=<your environment> -e 'import Pkg; Pkg.add("MKL")'
+```
+
+and `using GuliwerrJ` loads it from then on. You do not need `using MKL`, nor
+`MKL_NUM_THREADS=1`: GuliwerrJ keeps MKL on one thread inside its threaded sweeps and in worker
+processes (`pitfallsJ.md` jNUM6). On AMD CPUs MKL runs a generic code path and was measured
+0.7–1.06× of OpenBLAS, so it is not used there even when installed (`GULIWERRJ_BLAS=mkl`
+forces it, for comparisons). The same holds on Windows (checked on an Intel laptop).
+
+**Julia version on OpenBLAS.** Use Julia 1.13.4 or newer (`juliaup add 1.13.4`): the OpenBLAS of
+1.13.0–1.13.3 stops threads scaling beyond ~8, and `using GuliwerrJ` warns once if it finds it
+(`pitfallsJ.md` jNUM7). Accelerate (macOS default) and MKL are not affected; a session where
+GuliwerrJ loads MKL itself never shows the warning.
 
 ## Minimal working example — half-space SAW velocity
 

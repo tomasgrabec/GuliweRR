@@ -1,7 +1,7 @@
 name = "GuliwerrJ"
 uuid = "713aa40b-ecfe-4eff-9f33-1c295148dc42"
 authors = ["Tomas Grabec"]
-version = "6.0.0"
+version = "6.0.1"
 
 [deps]
 Contour = "d38c429a-6771-53c6-b99e-75d170b6e991"

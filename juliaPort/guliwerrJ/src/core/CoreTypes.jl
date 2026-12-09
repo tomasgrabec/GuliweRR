@@ -28,11 +28,13 @@ include("MaterialLibrary.jl")
 include("Structure.jl")
 include("BlasBackend.jl")
 include("ParallelPolicy.jl")
+include("TaskScratch.jl")
 include("Version.jl")
 include("ProbeKernel.jl")
 
 # BLAS/LAPACK backend (BlasBackend.jl): runs after AppleAccelerate's own __init__ (a
 # dependency loads first), so it sees the forwarding Accelerate set up, or undoes it on opt-out.
-__init__() = (_init_blas_backend!(); nothing)
+# Then, with the backend settled, one warning if it is a lock-affected old OpenBLAS.
+__init__() = (_init_blas_backend!(); _warn_openblas_lock(); nothing)
 
 end # module CoreTypes

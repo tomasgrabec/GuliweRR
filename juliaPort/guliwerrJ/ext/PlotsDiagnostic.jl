@@ -291,7 +291,7 @@ function _diagScatterByScore!(ax, fig, col, x, y, sizes, pts, colorBy, isWeak)
     sc = scatter!(ax, x, y; markersize = sizes, color = cVals, colormap = :grays,
                   colorrange = crange, strokewidth = [w ? 2.0 : 0.5 for w in isWeak],
                   strokecolor = [w ? Makie.RGBf(0.55, 0.55, 0.55) : Makie.RGBf(0, 0, 0) for w in isWeak])
-    fig !== nothing && Colorbar(fig[1, col], sc; label = cLabel)
+    fig !== nothing && Colorbar(fig[1, col], sc; label = _texlabel(cLabel))
     return sc
 end
 
@@ -335,7 +335,7 @@ function GuliwerrJ.plotClassificationCurve(singleResult, colorBy::Symbol = :type
                   "$(_diagMissingBackground(comp, false)) -- skipping the background."
         else
             lines!(ax, velAxis, curveYData; color = (:gray20, 0.8), linewidth = 1.5,
-                   label = "|$label|")
+                   label = _texlabel("|$label|"))
         end
     end
 
@@ -367,7 +367,7 @@ function GuliwerrJ.plotClassificationCurve(singleResult, colorBy::Symbol = :type
     end
 
     ax.xlabel = "velocity [km/s]"
-    hasBg && (ax.ylabel = yLabelStr)
+    hasBg && (ax.ylabel = _texlabel(yLabelStr))
     ax.title = "Classification curve (angle = $(round(singleResult.angle, digits = 1)) deg)"
     return ax
 end
@@ -493,7 +493,7 @@ function GuliwerrJ.plotDispersionCurves(sweepResult::CalcWavevecAngSweep2Layered
         hm = heatmap!(ax, xAxis[ord], velCommon, permutedims(plotData[:, ord]);
                        colormap = _diagRgbVector(ColMapGrayOrange()), colorKw...)
         if fig !== nothing
-            Colorbar(fig[1, 2], hm; label = cbLabel)
+            Colorbar(fig[1, 2], hm; label = _texlabel(cbLabel))
         end
     end
 
@@ -513,8 +513,8 @@ function GuliwerrJ.plotDispersionCurves(sweepResult::CalcWavevecAngSweep2Layered
                visible = showRitzBranches)
     end
 
-    ax.xlabel = xLabelStr
-    ax.ylabel = yLabelStr
+    ax.xlabel = _texlabel(xLabelStr)
+    ax.ylabel = _texlabel(yLabelStr)
     return ax
 end
 
@@ -585,8 +585,8 @@ function GuliwerrJ.plotDispersionCurvesPlate(sweepResult::CalcWavevecAngSweep2Pl
                label = dispName)
     end
 
-    ax.xlabel = xLabelStr
-    ax.ylabel = yLabelStr
+    ax.xlabel = _texlabel(xLabelStr)
+    ax.ylabel = _texlabel(yLabelStr)
 
     if showBounds
         structure = sweepResult.structure
@@ -754,7 +754,7 @@ function GuliwerrJ.plotSensitivitySpectrum(sensitivityAnalysis::SensitivityAnaly
     constLabels = ["c$(rc[1])$(rc[2])" for rc in posList]
 
     axBar = Axis(f[1, 1]; yscale = log10, xlabel = "transformed combination p",
-                 ylabel = "(√ψ_p)_norm = √(ψ_p/ψ_1)",
+                 ylabel = L"(\sqrt{\psi_p})_{\mathrm{norm}} = \sqrt{\psi_p/\psi_1}",
                  title = "Sensitivity spectrum ($P of $L optimised)")
     barColors = [i <= P ? Makie.RGBf(0.0, 0.4470, 0.7410) : Makie.RGBf(0.7, 0.7, 0.7) for i in 1:L]
     barplot!(axBar, 1:L, max.(roots, eps()); color = barColors)

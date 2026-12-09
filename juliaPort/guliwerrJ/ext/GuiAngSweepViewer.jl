@@ -139,10 +139,14 @@
 #      the map view -- discoverable (the map is right there when you go back), not actively
 #      wrong.
 #   3. IsoFreq's `plotType = :polar`: the map is drawn on a plain `Axis` in pol2cart X/Y
-#      (`plotPolarHeatmap`), so -- as in MATLAB -- a click is converted back to (angle, kPar),
-#      the crosshair is placed at pol2cart, and the angle/kParRange range fields do not set
-#      the axis limits (the colour range still applies). MATLAB also disables those fields;
-#      here they stay editable and take effect back in the Cartesian view.
+#      (`plotPolarHeatmap`), so -- as in MATLAB -- a click is converted back to (angle, kPar)
+#      and snaps to the shown samples, the crosshair is placed at pol2cart, and the
+#      angle/kParRange fields crop the drawn DATA (`plotDispersionMap`'s `polarRange`: only
+#      that wedge/annulus, true radius, grid following) instead of setting axis limits; the
+#      colour range applies as in the Cartesian view and survives a crop. Behaviour now matches
+#      MATLAB; what differs is only the trigger: the redraw listens on each field's
+#      `GuiRangeField.range` (wired once, not per rebuild), so a `setAxisRange!` call -- two
+#      box edits -- redraws twice where MATLAB's `applyAxisRange` redraws once.
 #   4. NO `showCrosshairAt` METHOD -- see the DRILL-DOWN section above.
 #   5. BASE VARIANT'S "0"/"10" HARDCODED VELOCITY-RANGE FALLBACK IS PORTED FAITHFULLY, even
 #      though it differs from `GuiSingleAngleViewer.jl`'s more principled Ritz-spectrum-derived
@@ -208,15 +212,17 @@ end
 """
     guiColorPlotObject(ax::Axis) -> Union{Nothing,Any}
 
-The first `Heatmap`/`Scatter` plot object on `ax` carrying a genuinely DATA-DRIVEN
+The first `Heatmap`/`Scatter`/`Poly` plot object on `ax` carrying a genuinely DATA-DRIVEN
 `colorrange` -- see this file's header ("COLOUR-RANGE CONTROL") for the
-`Makie.Automatic()` behaviour this relies on. `nothing` when nothing colour-mapped was drawn at
-all (e.g. `plotRitzModeMapPlate` under `criterion = :modeType`, or a classification diagnostic
-drawn with no Green background to show).
+`Makie.Automatic()` behaviour this relies on. `Poly` is the polar map
+([`plotPolarHeatmap`](@ref) draws its cells as polygons), so the colour range applies in polar
+view too, as in MATLAB. `nothing` when nothing colour-mapped was drawn at all (e.g.
+`plotRitzModeMapPlate` under `criterion = :modeType`, or a classification diagnostic drawn
+with no Green background to show).
 """
 function guiColorPlotObject(ax::Axis)
     for p in ax.scene.plots
-        (p isa Makie.Heatmap || p isa Makie.Scatter) || continue
+        (p isa Makie.Heatmap || p isa Makie.Scatter || p isa Makie.Poly) || continue
         cr = p.colorrange[]
         cr isa Makie.Automatic && continue
         return p
@@ -251,13 +257,13 @@ function guiRebindColorRange!(ax::Axis, cRangeField::GuiRangeField,
     loBox, hiBox = cRangeBoxes
     p = guiColorPlotObject(ax)
     if p === nothing
-        loBox.stored_string[] = ""
-        hiBox.stored_string[] = ""
+        guiSetBoxText!(loBox, "")
+        guiSetBoxText!(hiBox, "")
         return nothing
     end
     cr = p.colorrange[]
-    loBox.stored_string[] = string(round(Float64(cr[1]); sigdigits = 4))
-    hiBox.stored_string[] = string(round(Float64(cr[2]); sigdigits = 4))
+    guiSetBoxText!(loBox, string(round(Float64(cr[1]); sigdigits = 4)))
+    guiSetBoxText!(hiBox, string(round(Float64(cr[2]); sigdigits = 4)))
     colorListener[] = on(cRangeField.range) do r
         r === nothing && return
         p.colorrange[] = (Float32(r[1]), Float32(r[2]))
@@ -268,6 +274,20 @@ end
 # -----------------------------------------------------------------------------------------
 # Private pure helpers (`_asw`-prefixed -- private to this file, see deviation 8 above)
 # -----------------------------------------------------------------------------------------
+
+"""
+    _aswInRange(v, lo, hi) -> Bool or BitVector
+
+`v` (scalar or vector) inside `[lo, hi]`, inclusive, a `NaN` limit meaning none on that side,
+with the round-off tolerance `plotPolarHeatmap`'s crop uses (`1e-9 * maximum(abs, v)`) --
+`IsofreqAngSweepViewerGUI.m`'s local function `inRange`.
+"""
+function _aswInRange(v, lo::Real, hi::Real)
+    lo = isnan(lo) ? -Inf : Float64(lo)
+    hi = isnan(hi) ? Inf : Float64(hi)
+    tol = 1e-9 * maximum(abs, v)
+    return v isa Real ? (lo - tol <= v <= hi + tol) : ((v .>= lo - tol) .& (v .<= hi + tol))
+end
 
 """
     _aswNearestIndex(xs::AbstractVector{<:Real}, xQuery::Real) -> Union{Int,Nothing}
@@ -750,8 +770,8 @@ function GuliwerrJ.angSweepViewer(sweepResult::CalcAngSweepPlate; fig = nothing)
         if ok && state.yRangeField.range[] === nothing   # first draw: the map's own range
             reset_limits!(ax)
             yLo, yHi = ax.finallimits[].origin[2], ax.finallimits[].origin[2] + ax.finallimits[].widths[2]
-            state.yRangeBoxes[1].stored_string[] = string(round(yLo; sigdigits = 4))
-            state.yRangeBoxes[2].stored_string[] = string(round(yHi; sigdigits = 4))
+            guiSetBoxText!(state.yRangeBoxes[1], string(round(yLo; sigdigits = 4)))
+            guiSetBoxText!(state.yRangeBoxes[2], string(round(yHi; sigdigits = 4)))
         end
 
         guiRebindColorRange!(ax, state.cRangeField, state.cRangeBoxes, state.colorListener)
@@ -841,7 +861,8 @@ one possible map -- the Green `|G_33|` field vs. (angle, `kParRange`)
 ([`plotDispersionMap`](@ref)'s `CalcIsofreqAngSweepLayered` method) -- since this class never
 runs a Ritz solve at all. No `graphTypeMenu`/criterion dropdown (`nothing`); `modeMenu` is the
 scale-mode dropdown (`log`/`linear`); `plotTypeMenu` is the `cartesian`/`polar` dropdown --
-see this file's header, deviation 3, for clicks and ranges in the polar view.
+see this file's header, deviation 3, for clicks and ranges in the polar view (the
+angle/kParRange fields crop the polar map to that wedge/annulus).
 
 `onSelect`, if set, is called `(angle, kParVal)` -- NOT the base/Plate variants'
 `(angle, modeNo, velSnapped, velRaw)` -- matching `IsofreqAngSweepViewerGUI`'s own
@@ -879,15 +900,63 @@ function GuliwerrJ.angSweepViewer(sweepResult::CalcIsofreqAngSweepLayered; fig =
                             Ref{Union{Nothing,Function}}(nothing), () -> nothing, (x, y) -> nothing,
                             () -> nothing)
 
+    # The polar crop, read from the angle/kParRange fields (MATLAB's polarRange): a blank or
+    # unparseable entry is NaN (that limit from the data), an empty or inverted pair (NaN, NaN)
+    # (ignored, as the Cartesian view ignores it)
+    function _polarRange()
+        r = Float64[something(tryparse(Float64, t), NaN)
+                    for t in (state.xRangeField.loText[], state.xRangeField.hiText[],
+                              state.yRangeField.loText[], state.yRangeField.hiText[])]
+        for p in (1, 3)
+            if r[p + 1] <= r[p]   # false whenever either is NaN
+                r[p] = NaN
+                r[p + 1] = NaN
+            end
+        end
+        return r
+    end
+
+    # Masks of the angle/kParRange samples the map shows (MATLAB's shownSamples): all in the
+    # Cartesian view, the polar crop's samples in polar view
+    function _shownSamples()
+        angs, ks = state.result.angles, state.result.kParRange
+        _isPolar() || return trues(length(angs)), trues(length(ks))
+        r = _polarRange()
+        return _aswInRange(angs, r[1], r[2]), _aswInRange(ks, r[3], r[4])
+    end
+
+    # A range-field edit (MATLAB's applyAxisRange for x/y): axis limits in the Cartesian view;
+    # in polar view the axes hold pol2cart X/Y, so the map is redrawn cropped, the colour range
+    # and the crosshair (if its point is still shown) kept
+    function _onAngleKParRangeEdit!(kind::Symbol)
+        ax = state.ax
+        ax === nothing && return nothing   # drilled in: the field state persists for the way back
+        if _isPolar()
+            oldPos = state.crosshair === nothing ? Point2f(NaN, NaN) : state.crosshair[]
+            _drawMap!(keepColour = true)
+            if state.crosshair !== nothing && all(isfinite, oldPos)
+                angMask, kMask = _shownSamples()
+                a, k = atand(oldPos[2], oldPos[1]), hypot(oldPos[1], oldPos[2])
+                shownA, shownK = state.result.angles[angMask], state.result.kParRange[kMask]
+                if !isempty(shownA) && !isempty(shownK) &&
+                   _aswInRange(a, minimum(shownA), maximum(shownA)) &&
+                   _aswInRange(k, minimum(shownK), maximum(shownK))
+                    state.crosshair[] = oldPos
+                end
+            end
+        else
+            r = (kind === :x ? state.xRangeField : state.yRangeField).range[]
+            r === nothing || (kind === :x ? xlims!(ax, r) : ylims!(ax, r))
+        end
+        return nothing
+    end
+
     function _buildMapContent!()
         ax, sideGL, _ = guiPlotWithSidePanel(state.contentGL[1, 1])
         state.ax = ax
         _, xLoBox, xHiBox = guiRangeFieldPair(sideGL, 1, "Angle [deg] min/max"; state = state.xRangeField)
         _, yLoBox, yHiBox = guiRangeFieldPair(sideGL, 3, "kParRange min/max"; state = state.yRangeField)
         _, cLoBox, cHiBox = guiRangeFieldPair(sideGL, 5, "Colour min/max"; state = state.cRangeField)
-        # the angle/kParRange fields set the limits in the Cartesian view only (deviation 3)
-        on(r -> (r === nothing || _isPolar() || xlims!(ax, r); nothing), state.xRangeField.range)
-        on(r -> (r === nothing || _isPolar() || ylims!(ax, r); nothing), state.yRangeField.range)
         state.xRangeBoxes = (xLoBox, xHiBox)
         state.yRangeBoxes = (yLoBox, yHiBox)
         state.cRangeBoxes = (cLoBox, cHiBox)
@@ -897,13 +966,18 @@ function GuliwerrJ.angSweepViewer(sweepResult::CalcIsofreqAngSweepLayered; fig =
         return nothing
     end
 
-    function _redraw!()
+    # Draw the map for the current scale/plot type -- in polar view cropped to the
+    # angle/kParRange fields (_polarRange). `keepColour`: keep the colour fields' range (a crop
+    # redraw) instead of re-defaulting it from the fresh draw (a scale/plot-type change).
+    function _drawMap!(; keepColour::Bool = false)
         ax = state.ax
         ax === nothing && return nothing
+        cKeep = keepColour ? state.cRangeField.range[] : nothing
         guiEmptyAxis!(ax)
         scaleMode = scaleSymbols[state.modeMenu.i_selected[]]
         plotType = plotTypeSymbols[state.plotTypeMenu.i_selected[]]
-        # plotPolarHeatmap's aspect and hidden decorations outlive empty!(ax)
+        # plotPolarHeatmap's aspect, fixed limits and hidden decorations outlive empty!(ax)
+        ax.limits[] = (nothing, nothing)
         ax.aspect = nothing
         for a in (:xlabelvisible, :ylabelvisible, :xticklabelsvisible, :yticklabelsvisible,
                   :xticksvisible, :yticksvisible, :xgridvisible, :ygridvisible,
@@ -912,16 +986,19 @@ function GuliwerrJ.angSweepViewer(sweepResult::CalcIsofreqAngSweepLayered; fig =
         end
         ok, errMsg = true, ""
         try
-            plotDispersionMap(state.result, 1, scaleMode, (-5.0, -2.0), plotType; ax = ax)
+            plotDispersionMap(state.result, 1, scaleMode, (-5.0, -2.0), plotType; ax = ax,
+                              polarRange = plotType === :polar ? _polarRange() : nothing)
         catch err
             ok, errMsg = false, sprint(showerror, err)
         end
 
+        if cKeep !== nothing
+            p = guiColorPlotObject(ax)
+            p === nothing || (p.colorrange[] = (Float32(cKeep[1]), Float32(cKeep[2])))
+        end
         guiRebindColorRange!(ax, state.cRangeField, state.cRangeBoxes, state.colorListener)
         state.crosshair = guiCrosshair!(ax)
-        if plotType === :polar
-            autolimits!(ax)   # drop limits a Cartesian range left behind
-        else
+        if plotType !== :polar   # polar: plotPolarHeatmap fixed the limits to the map and its labels
             _aswReapplyRange!(ax, state.xRangeField, :x)
             _aswReapplyRange!(ax, state.yRangeField, :y)
         end
@@ -929,22 +1006,26 @@ function GuliwerrJ.angSweepViewer(sweepResult::CalcIsofreqAngSweepLayered; fig =
         ok ? guiSetStatusOk!(state.statusLabel, "") : guiSetStatusError!(state.statusLabel, errMsg)
         return nothing
     end
-    state.redraw! = _redraw!
+    state.redraw! = () -> _drawMap!()
 
     function _onClicked!(x::Float64, y::Float64)
         state.ax === nothing && return nothing
+        angMask, kMask = _shownSamples()   # a cropped polar map snaps to what it shows
+        (any(angMask) && any(kMask)) || return nothing   # the crop keeps nothing: nothing to select
+        angs = state.result.angles
         if _isPolar()   # the axes hold pol2cart X/Y; nearest angle on the circle
             th, kPos = atand(y, x), hypot(x, y)
-            angs = state.result.angles
-            angNo = isempty(angs) ? nothing : argmin(abs.(mod.(angs .- th .+ 180, 360) .- 180))
+            angDist = abs.(mod.(angs .- th .+ 180, 360) .- 180)
         else
             kPos = y
-            angNo = _aswNearestIndex(state.result.angles, x)
+            angDist = abs.(angs .- x)
         end
-        angNo === nothing && return nothing
+        angDist[.!angMask] .= Inf
+        angNo = argmin(angDist)
         state.currentAngNo[] = angNo
-        kIdx = _aswNearestIndex(state.result.kParRange, kPos)
-        kIdx === nothing && return nothing
+        kDist = abs.(state.result.kParRange .- kPos)
+        kDist[.!kMask] .= Inf
+        kIdx = argmin(kDist)
         kParVal = state.result.kParRange[kIdx]
         angleVal = state.result.angles[angNo]
 
@@ -995,6 +1076,11 @@ function GuliwerrJ.angSweepViewer(sweepResult::CalcIsofreqAngSweepLayered; fig =
     on(_ -> state.toggleDrillDown!(), viewBtn.clicks)
     on(_ -> state.redraw!(), scaleMenu.i_selected)
     on(_ -> state.redraw!(), plotTypeMenu.i_selected)
+    # the angle/kParRange fields, in both views -- wired ONCE here, not in _buildMapContent!:
+    # the GuiRangeField state outlives every drill-down rebuild, so a per-build listener
+    # would pile up (and act on a dead axis)
+    on(_ -> _onAngleKParRangeEdit!(:x), state.xRangeField.range)
+    on(_ -> _onAngleKParRangeEdit!(:y), state.yRangeField.range)
     _aswWireStepper!(scaleMenu, scalePrev, scaleNext, length(scaleItems))
     _aswWireStepper!(plotTypeMenu, ptPrev, ptNext, length(plotTypeItems))
 
@@ -1013,7 +1099,9 @@ end
 
 Set one map range (`:x`, `:y` or `:c`) from code, as if typed into its min/max fields -- see
 [`guiSetRangeFromCode!`](@ref). Throws while drilled into a single angle (the map's fields are
-not mounted then) and for `:c` when the current plot has no data-driven colour range.
+not mounted then) and for `:c` when the current plot has no data-driven colour range. In the
+isoFreq variant's polar view `:x`/`:y` set the angle/kParRange crop, and a kept limit whose
+field is blank comes from the data (the axes' limits are pol2cart X/Y there).
 """
 function GuliwerrJ.setAxisRange!(viewer::AngSweepViewer, axis::Symbol, lims)
     owner = "angSweepViewer"
@@ -1026,9 +1114,25 @@ function GuliwerrJ.setAxisRange!(viewer::AngSweepViewer, axis::Symbol, lims)
     if axis === :c
         guiSetRangeFromCode!(owner, viewer.cRangeField, viewer.cRangeBoxes, lims, Float64.(p.colorrange[]))
     elseif axis === :x
-        guiSetRangeFromCode!(owner, viewer.xRangeField, viewer.xRangeBoxes, lims, guiAxisLimits(viewer.ax, :x))
+        guiSetRangeFromCode!(owner, viewer.xRangeField, viewer.xRangeBoxes, lims, _aswCodeRangeFallback(viewer, :x))
     else
-        guiSetRangeFromCode!(owner, viewer.yRangeField, viewer.yRangeBoxes, lims, guiAxisLimits(viewer.ax, :y))
+        guiSetRangeFromCode!(owner, viewer.yRangeField, viewer.yRangeBoxes, lims, _aswCodeRangeFallback(viewer, :y))
     end
     return nothing
+end
+
+"""
+    _aswCodeRangeFallback(viewer::AngSweepViewer, axis::Symbol) -> Tuple{Float64,Float64}
+
+The limit a `setAxisRange!` call keeps where the field is blank: the axis' current limits,
+or -- isoFreq variant in polar view, whose axes hold pol2cart X/Y -- the data's angle/kParRange
+extent (MATLAB passes `setAxisRange` the same data limits there).
+"""
+function _aswCodeRangeFallback(viewer::AngSweepViewer, axis::Symbol)
+    if viewer.result isa CalcIsofreqAngSweepLayered && viewer.plotTypeMenu !== nothing &&
+       viewer.plotTypeMenu.i_selected[] == 2
+        v = axis === :x ? viewer.result.angles : viewer.result.kParRange
+        return (Float64(minimum(v)), Float64(maximum(v)))
+    end
+    return guiAxisLimits(viewer.ax, axis)
 end

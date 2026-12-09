@@ -125,7 +125,8 @@ block alone for `nLay > 1`; diagnostics when `withDiagnostics`.
 """
 function calc(s::RitzSolverSAW, withDiagnostics::Bool = true,
                precomp::NamedTuple = NamedTuple())
-    return first(calcWithGamma(s, withDiagnostics, precomp))
+    # the GammaMatrix is dropped here, so it may live in task scratch (core/TaskScratch.jl)
+    return first(_calcWithGamma(s, withDiagnostics, precomp, true))
 end
 
 """
@@ -136,8 +137,11 @@ end
 for a caller that evaluates Rayleigh quotients or derivatives on the same matrices (the solver
 does not store it, see the [`RitzSolver`](@ref) field table).
 """
-function calcWithGamma(s::RitzSolverSAW, withDiagnostics::Bool = true,
-                       precomp::NamedTuple = NamedTuple())
+calcWithGamma(s::RitzSolverSAW, withDiagnostics::Bool = true, precomp::NamedTuple = NamedTuple()) =
+    _calcWithGamma(s, withDiagnostics, precomp, false)
+
+function _calcWithGamma(s::RitzSolverSAW, withDiagnostics::Bool, precomp::NamedTuple,
+                        scratchGamma::Bool)
     nullConstrMat = precomp_field(precomp, :nullConstrMat,
         () -> buildConstraintMatrix(s.structure.calcParams, SAWBoundary()))
     dKdC_cell    = precomp_field(precomp, :dKdC_cell)
@@ -145,7 +149,7 @@ function calcWithGamma(s::RitzSolverSAW, withDiagnostics::Bool = true,
 
     # K, dK/dD, M: a local, not stored (see the RitzSolver field table)
     gm = calc(s.structure, SAWBoundary(), s.angle;
-               dKdC_cell = dKdC_cell, d2KdCdD_cell = d2KdCdD_cell)
+               dKdC_cell = dKdC_cell, d2KdCdD_cell = d2KdCdD_cell, scratch = scratchGamma)
     out = _rebuild(s; nullConstrMat = nullConstrMat,
                        diagnostics = RitzDiagnostics())
 

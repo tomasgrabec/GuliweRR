@@ -77,6 +77,49 @@ classdef GuiCommon
     end
 
     %%% ===================================================================
+    %%% Number formatting
+    %%% ===================================================================
+    methods (Static)
+        function s = formatNumber(x)
+        %%% A number as the short, readable text of a viewer label: 4 significant
+        %%% digits, never an exponent in the everyday range, trailing zeros dropped
+        %%% >> s = GuiCommon.formatNumber(x)
+        %%%
+        %%% INPUT: 1. x .. real scalar
+        %%% OUTPUT: s .. char row, e.g. 10000 -> '10000', 3500 -> '3500', 12.5 -> '12.5',
+        %%%              0.0025 -> '0.0025', 3 -> '3'
+        %%%
+        %%% sprintf('%.4g') alone gives '1e+04' for 10000 (it switches to an exponent
+        %%% once the value needs more than 4 integer digits), which is how a
+        %%% wavelength of 10000 used to read in the dropdowns. Here the value is
+        %%% rounded to 4 significant digits and written out in full for
+        %%% 1e-4 <= |x| < 1e7; outside that range (and for Inf/NaN) the compact
+        %%% '%.4g' form is kept, since a fixed-point string would be unreadable.
+        %%% The rounding goes through sprintf('%.3e'), a C-printf rounding the Julia
+        %%% twin (guiFormatNumber) shares, so both languages print identical strings.
+        %%% The unit is not this function's business: wavelengths are in whatever
+        %%% unit realThickness was given in.
+            x = double(x);
+            if x == 0
+                s = '0';
+                return
+            end
+            if ~isfinite(x)
+                s = sprintf('%.4g', x);
+                return
+            end
+            %%% the thresholds act on the ROUNDED value, so 9999.7 (-> 10000) is
+            %%% written in full rather than as '1e+04'
+            ar = abs(str2double(sprintf('%.3e', x)));
+            if ar >= 1e4 && ar < 1e7
+                s = sprintf('%.0f', str2double(sprintf('%.3e', x)));
+            else
+                s = sprintf('%.4g', x);   % fixed notation below 1e4 (zeros stripped); exponent outside the range
+            end
+        end
+    end
+
+    %%% ===================================================================
     %%% Figure / layout scaffolding
     %%% ===================================================================
     methods (Static)

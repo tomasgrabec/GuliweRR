@@ -107,7 +107,8 @@ angle x velocity, via [`pcolorCenteredGrid`](@ref)'s edge convention. Port of
 function plotGreenMap end
 
 """
-    plotDispersionMap(sweepResult, omegaIdx, scaleMode, climRange, plotType; ax=nothing) -> Axis
+    plotDispersionMap(sweepResult, omegaIdx, scaleMode, climRange, plotType; ax=nothing,
+                      polarRange=nothing) -> Axis
 
 Dispersion map (2D wavevec/angle or freq/angle sweep) at one outer-loop index. Port of
 `Vis.plotDispersionMap`. Implemented in the Makie extension; see
@@ -116,7 +117,7 @@ Dispersion map (2D wavevec/angle or freq/angle sweep) at one outer-loop index. P
 function plotDispersionMap end
 
 """
-    plotPolarHeatmap(angles, radius, C; ax=nothing) -> Axis
+    plotPolarHeatmap(angles, radius, C; ax=nothing, angRange=nothing, radRange=nothing) -> Axis
 
 Generic polar heatmap helper shared by several angular-map plots. Port of
 `Vis.plotPolarHeatmap`. Implemented in the Makie extension.

@@ -1,4 +1,4 @@
-# core — ElastConsts, Material, CalcParams, Structure, ParallelPolicy, ProbeKernel
+# core — ElastConsts, Material, CalcParams, Structure, ParallelPolicy, OnceWarning, ProbeKernel
 
 `guliwerr/core/`. The building blocks every solver (Ritz, Christoffel, GreenSolver) is handed as input: a material's elastic tensor, its orientation, the numerical mesh for one layer, the layer stack itself, a shared parallel-execution policy, and (experimental) the wavevector weight of a finite measurement. None of these classes do any wave physics themselves — they describe the problem; the solvers in `guliwerr/solvers/` consume it.
 
@@ -92,6 +92,10 @@ A stateless static class shared by every angle, wavevector, and frequency sweep 
 A thread pool shares the client's memory, so broadcast data — elastic tensors, `CalcParams`, and especially the cached `rawByDepthCell` — is not duplicated per worker. The per-angle results are what a sweep's RAM grows with (at `'full'` the eigenvectors are the largest part, ~0.35–7 MB per angle, `docs/pitfalls.md` NUM4), and a process pool would add the broadcast cost once per worker on top. On a production-sized sweep (hundreds of angles, `legOrder` ~70, `relDepth` ~30) a thread pool is several times faster than serial at a modest memory cost, while a process pool of the same width is slower and uses several times the RAM.
 
 `AUTO_THRESHOLD=20` is a single fixed crossover, not scaled by `legO`/`nVelGreen`. Thread-based `parfor` parallelises raw numeric kernels well but classdef method-dispatch overhead (`validateattributes`, string-mode switches) poorly, so the speed-up appears only once the per-angle numeric cost (`GreenSolver.calc` at realistic `nVelGreen`) dominates; small sweeps (a few dozen angles, modest `legO` and `nVelGreen`) show essentially no speed-up. A cost-aware threshold would need a real cost model. Use `useParallel="never"` for debugging, since `parfor` mangles stack traces and breakpoints.
+
+## OnceWarning — "once per session" warnings in a parallel sweep
+
+A few warnings are shown once per session and then switch themselves off (`GreenSolver` tiny η and near-isotropic notice, `GreenScore` step cap, `RitzScore` basis check; `warning('on', id)` re-enables one). MATLAB keeps the warning state per thread, so in a thread-pool `parfor` each worker has its own copy, and such a warning used to print once per worker (12 times on a 12-worker pool). The two `parfor` loops (`CalcCommon.forEachElement`, `SensitivityAnalysis`) therefore run each item deferred: the worker starts from the client's warning state (so a warning the user switched off stays off on the workers), `OnceWarning.issue` only records a once-warning raised there, and after the loop the client issues each recorded warning whose ID is still on, once. The worker-side flag and record are a persistent variable, which MATLAB keeps per worker. Serial code is unaffected. The cost is a few microseconds per item. A new once-warning calls `OnceWarning.issue(id, fmt, args...)`; a new `parfor` wraps its body as `forEachElement` does.
 
 ## ProbeKernel — wavevector weight of a finite measurement (experimental)
 

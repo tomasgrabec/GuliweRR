@@ -82,7 +82,7 @@
   <nav class="side">
     <div class="brand-full"><span class="mark">&#9670;</span><span class="name">GuliweRR</span></div>
     <div class="brand-sub">Full function reference</div>
-    <div class="stats">64 classes/functions &middot; 1152 members</div>
+    <div class="stats">66 classes/functions &middot; 1170 members</div>
     <div class="toolbar"><button id="expandAll">Expand all</button><button id="collapseAll">Collapse all</button></div>
     <div class="group">
   <div class="group-label">Setup</div>
@@ -90,7 +90,7 @@
 </div>
 <div class="group">
   <div class="group-label">Core building blocks</div>
-  <ul><li><a href="#core-elastconsts">ElastConsts</a></li><li><a href="#core-material">Material</a></li><li><a href="#core-calcparams">CalcParams</a></li><li><a href="#core-structure">Structure</a></li><li><a href="#core-probekernel">ProbeKernel</a></li><li><a href="#core-parallelpolicy">ParallelPolicy</a></li></ul>
+  <ul><li><a href="#core-elastconsts">ElastConsts</a></li><li><a href="#core-material">Material</a></li><li><a href="#core-calcparams">CalcParams</a></li><li><a href="#core-structure">Structure</a></li><li><a href="#core-probekernel">ProbeKernel</a></li><li><a href="#core-parallelpolicy">ParallelPolicy</a></li><li><a href="#core-oncewarning">OnceWarning</a></li></ul>
 </div>
 <div class="group">
   <div class="group-label">Christoffel solver</div>
@@ -98,11 +98,11 @@
 </div>
 <div class="group">
   <div class="group-label">Green's function solver</div>
-  <ul><li><a href="#green-greensolver">GreenSolver</a></li></ul>
+  <ul><li><a href="#green-greensolver">GreenSolver</a></li><li><a href="#green-greensetup">GreenSetup</a></li></ul>
 </div>
 <div class="group">
   <div class="group-label">Ritz solver</div>
-  <ul><li><a href="#ritz-ritzsolver">RitzSolver</a></li><li><a href="#ritz-ritzsolversaw">RitzSolverSAW</a></li><li><a href="#ritz-ritzsolverlamb">RitzSolverLamb</a></li><li><a href="#ritz-gammamatrix">GammaMatrix</a></li><li><a href="#ritz-zgvnewton">ZgvNewton</a></li></ul>
+  <ul><li><a href="#ritz-ritzsolver">RitzSolver</a></li><li><a href="#ritz-ritzsolversaw">RitzSolverSAW</a></li><li><a href="#ritz-ritzsolverlamb">RitzSolverLamb</a></li><li><a href="#ritz-zgvnewton">ZgvNewton</a></li><li><a href="#ritz-gammamatrix">GammaMatrix</a></li></ul>
 </div>
 <div class="group">
   <div class="group-label">Forward calculations</div>
@@ -1463,6 +1463,97 @@
 </div>
 
 </article>
+<article class="klass" id="core-oncewarning">
+  <h3>OnceWarning <span class="kind">value class</span></h3>
+  <pre class="help klass-help">% OnceWarning — "shown once per session" warnings that stay once in a parallel sweep
+ %
+ % A once-per-session warning is issued while its ID is 'on' and then switched 'off'
+ % (warning('on', id) re-enables it). MATLAB keeps the warning state per THREAD, so in
+ % a thread-pool parfor every worker has its own copy: without help, such a warning
+ % prints once per pool worker (12x on a 12-worker pool).
+ %
+ % The parallel loops (CalcCommon.forEachElement, SensitivityAnalysis) therefore run
+ % each item "deferred": the worker starts from the client's warning state, a once-
+ % warning raised there is only recorded, and after the loop the client issues each
+ % recorded warning whose ID is still 'on' in the client — once, and switches it off.
+ % Serial code is unaffected: issue() warns directly, as before.
+ %
+ % Usage at a warning site:
+ %     OnceWarning.issue('Class:method:id', 'fmt %g ...', args...)
+ % Usage around a parfor body (pending = cell(nItems, 1) before the loop):
+ %     OnceWarning.beginDeferred(ws);          % ws = warning; taken before the loop
+ %     ... per-item work ...
+ %     pending{i} = OnceWarning.endDeferred();
+ % and after the loop:  OnceWarning.flush(pending)
+ %
+ % The deferral flag and the record live in a persistent variable, which MATLAB keeps
+ % per thread-pool worker, separate from the client's.
+ %
+ % GuliweRR v6.0</pre>
+  <h4>Methods</h4>
+<div class="members"><details class="member">
+  <summary><code>obj = OnceWarning()</code></summary>
+  <pre class="help">% OnceWarning — "shown once per session" warnings that stay once in a parallel sweep
+ %
+ % A once-per-session warning is issued while its ID is 'on' and then switched 'off'
+ % (warning('on', id) re-enables it). MATLAB keeps the warning state per THREAD, so in
+ % a thread-pool parfor every worker has its own copy: without help, such a warning
+ % prints once per pool worker (12x on a 12-worker pool).
+ %
+ % The parallel loops (CalcCommon.forEachElement, SensitivityAnalysis) therefore run
+ % each item "deferred": the worker starts from the client's warning state, a once-
+ % warning raised there is only recorded, and after the loop the client issues each
+ % recorded warning whose ID is still 'on' in the client — once, and switches it off.
+ % Serial code is unaffected: issue() warns directly, as before.
+ %
+ % Usage at a warning site:
+ %     OnceWarning.issue('Class:method:id', 'fmt %g ...', args...)
+ % Usage around a parfor body (pending = cell(nItems, 1) before the loop):
+ %     OnceWarning.beginDeferred(ws);          % ws = warning; taken before the loop
+ %     ... per-item work ...
+ %     pending{i} = OnceWarning.endDeferred();
+ % and after the loop:  OnceWarning.flush(pending)
+ %
+ % The deferral flag and the record live in a persistent variable, which MATLAB keeps
+ % per thread-pool worker, separate from the client's.
+ %
+ % GuliweRR v6.0</pre>
+</details>
+<details class="member">
+  <summary><code>OnceWarning.beginDeferred(ws)</code></summary>
+  <pre class="help">% Start a deferred parallel item on a worker: the client's warning state, an empty record
+ % &gt;&gt; OnceWarning.beginDeferred(ws)
+ %
+ % INPUT:  1. ws .. the client's warning state, ws = warning, taken before the loop</pre>
+</details>
+<details class="member">
+  <summary><code>pending = OnceWarning.endDeferred()</code></summary>
+  <pre class="help">% End a deferred item: return its recorded warnings, stop deferring
+ % &gt;&gt; pending = OnceWarning.endDeferred()
+ %
+ % OUTPUT: pending .. {n x 2} cell of {id, message}, in the order raised</pre>
+</details>
+<details class="member">
+  <summary><code>OnceWarning.flush(pendingCell)</code></summary>
+  <pre class="help">% Issue, on the client, the warnings recorded by deferred items (each ID at most once)
+ % &gt;&gt; OnceWarning.flush(pendingCell)
+ %
+ % INPUT:  1. pendingCell .. cell of endDeferred outputs, one per item (empty ones allowed)</pre>
+</details>
+<details class="member">
+  <summary><code>OnceWarning.issue(id, fmt, varargin)</code></summary>
+  <pre class="help">% Issue a once-per-session warning: warn (or record, inside a deferred item) and switch the ID off
+ % &gt;&gt; OnceWarning.issue(id, fmt, args...)
+ %
+ % INPUT:  1. id      .. warning identifier, e.g. 'GreenSolver:calc:tinyEta'
+ %         2. fmt     .. format string, as for warning()
+ %         3. varargin .. format arguments
+ %
+ % Does nothing while the ID is 'off'.</pre>
+</details>
+</div>
+
+</article>
 
 </section>
 <section id="christoffel">
@@ -1727,6 +1818,12 @@
  %       % (with eta = SawSpectrum.ETA) and reads obj.G_eff (G13_eff).
  %   obj = GreenSolver.calc(structure, 0, velAxis, 3, 3, 'ScanMode', 'isoFreq', 'Omega0', w0)
  %       % fixed frequency, swept |k∥| (layered dispersion)
+ %   gs  = GreenSolver.setup(structure, angle, 'Eta', 3e-4)
+ %   obj = GreenSolver.calc(gs, v, 1, 3)
+ %       % setup once, evaluate many: gs (a GreenSetup) holds the per-(structure,
+ %       % angle) part and the options Eta/ScanMode/Omega0; each calc(gs, ...) runs
+ %       % only the per-velocity part and gives the bitwise same object as the
+ %       % direct call. For single-velocity refinement (e.g. fminbnd on |G_eff|).
  %
  % Output:
  %   obj.G       — G_IJ(+k∥)  (complex), for the requested (forceDir,displDir)
@@ -1846,12 +1943,23 @@
  %              2. displDir .. displacement direction J (default = 3, TGS)</pre>
 </details>
 <details class="member">
-  <summary><code>[obj, dispFieldOut] = GreenSolver.calc(structure, angle, velRange, forceDir, displDir, varargin)</code></summary>
+  <summary><code>[obj, dispFieldOut] = GreenSolver.calc(structureOrSetup, varargin)</code></summary>
   <pre class="help">% Calculate the G_IJ surface Green's function for a Structure object.
  % &gt;&gt; obj = GreenSolver.calc(structure, angle, velRange, forceDir, displDir)
  % &gt;&gt; obj = GreenSolver.calc(..., 'ScanMode', 'isoFreq', 'Omega0', w0, 'ComputeMinus', false, 'Eta', 3e-3)
+ % &gt;&gt; obj = GreenSolver.calc(gs, velRange, forceDir, displDir, 'ComputeMinus', false)
+ %
+ % SETUP ONCE, EVALUATE MANY: gs = GreenSolver.setup(structure, angle, 'Eta', ...,
+ %   'ScanMode', ..., 'Omega0', ...) holds everything that depends only on
+ %   (structure, angle) and those three options; calc(gs, velRange, I, J, ...)
+ %   then runs only the per-velocity part and returns the bitwise same object as
+ %   the direct call (which builds its setup the same way). For many calls on
+ %   single velocities or short axes, e.g. a peak refinement. With a setup, the
+ %   setup options cannot be passed again ('GreenSolver:calc:setupOption').
  %
  % INPUT:  1. structure   .. Structure object; mater(1)=substrate, mater(nLay)=surface
+ %                           -- or a GreenSetup (GreenSolver.setup); then angle is
+ %                           left out and the arguments start at velRange
  %         2. angle       .. propagation angle [degrees] — rotates dirMat in-plane
  %  (opt)  3. velRange    .. phase-velocity scan range [km/s]; default linspace(0.1,10,5000)
  %  (opt)  4. forceDir    .. force direction I (default = 1 = propagation, for TGS)
@@ -1926,6 +2034,109 @@
  %
  % References: Every et al. 1997 JASA 102; Every 2015 JASA 138;
  %             Maznev et al. 1999 JAP 86; Every 2002 MST 13.</pre>
+</details>
+<details class="member">
+  <summary><code>gs = GreenSolver.setup(structure, angle, varargin)</code></summary>
+  <pre class="help">% Build the velocity-independent part of a Green solve once, for many GreenSolver.calc calls.
+ % &gt;&gt; gs = GreenSolver.setup(structure, angle)
+ % &gt;&gt; gs = GreenSolver.setup(structure, angle, 'Eta', 3e-4, 'ScanMode', 'isoFreq', 'Omega0', w0)
+ % &gt;&gt; g  = GreenSolver.calc(gs, velRange, forceDir, displDir, 'ComputeMinus', tf)
+ %
+ % INPUT:  1. structure .. Structure object; mater(1)=substrate, mater(nLay)=surface
+ %         2. angle     .. propagation angle [degrees]
+ %  (opt)  Name-Value ([] = default), fixed for the setup:
+ %         'Eta'      .. limiting-absorption damping (default 3e-4)
+ %         'ScanMode' .. 'isoWavevec' (default) | 'isoFreq'
+ %         'Omega0'   .. isoFreq reference velocity [km/s]; default [] = max(velRange)
+ %                       of each calc call, as in the direct call
+ %
+ % OUTPUT: GreenSetup object: validated options, the rotated layers' sextic tables
+ %         (Calc_DetW_byChristoffel), traction and Christoffel contraction matrices,
+ %         near-isotropic flags and film depths.
+ %
+ % GreenSolver.calc(gs, velRange, I, J) gives the bitwise same object as
+ % GreenSolver.calc(structure, angle, velRange, I, J, &lt;the same options&gt;): the direct
+ % call builds its setup with this function and then runs the same per-velocity code.
+ % Only the setup work (rotation, anisotropy screen, sextic tables) is not repeated:
+ % it is roughly a quarter of a single-velocity call for cubic layers, and more for
+ % lower symmetries, whose anisotropy ratio is scanned per setup.
+ % Velocity range, (forceDir, displDir), 'ComputeMinus' and the full output (nargout &gt; 1)
+ % are per call. Errors carry GreenSolver.calc's identifiers, since calc is the usual
+ % entry point. The near-isotropic and tiny-eta notices are raised here, i.e. once per
+ % setup. Julia counterpart: green_setup.
+ %
+ % See GreenSolver.calc (DAMPING, NEAR-ISOTROPIC NOTICE) and
+ % docs/reference/architecture/green.md.</pre>
+</details>
+</div>
+
+</article>
+<article class="klass" id="green-greensetup">
+  <h3>GreenSetup <span class="kind">value class</span></h3>
+  <pre class="help klass-help">% The velocity-independent part of a GreenSolver.calc solve, for one (structure, angle)
+ % and one set of setup options (Eta, ScanMode, Omega0). Built by GreenSolver.setup.
+ %
+ % Value class with read-only properties: a setup carries no state between calls, so
+ % one setup can serve any number of GreenSolver.calc(gs, velRange, I, J) calls (e.g. a
+ % peak refinement that evaluates one velocity at a time), also on parfor workers.
+ % Every such call gives the bitwise same result as the direct call
+ % GreenSolver.calc(structure, angle, velRange, I, J, 'Eta', ..., 'ScanMode', ...,
+ % 'Omega0', ...), which itself builds a setup and runs the same code.
+ %
+ % Julia counterpart: GreenSetup / green_setup (juliaPort/guliwerrJ).
+ %
+ % Usage:
+ %   gs = GreenSolver.setup(structure, angle, 'Eta', 3e-4)
+ %   g  = GreenSolver.calc(gs, 2.85, 1, 3);   % g.G_eff = G13_eff at 2.85 km/s
+ %
+ % Properties are in GreenSolver.calc's internal layer order: index 1 = surface film ...
+ % nLay = substrate (the reverse of Structure's order).
+ %
+ % GuliweRR v6.0</pre>
+  <h4>Properties</h4>
+<div class="members"><details class="member">
+  <summary><code>obj.C3_lay</code></summary>
+  <pre class="help">{nLay x 1} [3 x 9] traction contraction matrices</pre>
+</details>
+<details class="member">
+  <summary><code>obj.DetW_lay</code></summary>
+  <pre class="help">{nLay x 1} [7 x 4] velocity-independent sextic tables</pre>
+</details>
+<details class="member">
+  <summary><code>obj.cumDepthFromBelow</code></summary>
+  <pre class="help">nFilm x 1, normalised film-top depths (empty for a half-space)</pre>
+</details>
+<details class="member">
+  <summary><code>obj.density</code></summary>
+  <pre class="help">[g/cm^3] per layer, internal order</pre>
+</details>
+<details class="member">
+  <summary><code>obj.elTenPerm_lay</code></summary>
+  <pre class="help">{nLay x 1} [9 x 9] Christoffel (Gamma) contraction matrices</pre>
+</details>
+<details class="member">
+  <summary><code>obj.eta   (default: NaN)</code></summary>
+  <pre class="help">limiting-absorption damping</pre>
+</details>
+<details class="member">
+  <summary><code>obj.isIsotropic</code></summary>
+  <pre class="help">per layer: closed-form SH/SV basis at degenerate shear roots</pre>
+</details>
+<details class="member">
+  <summary><code>obj.nFilm   (default: 0)</code></summary>
+  <pre class="help">number of films, nLay - 1</pre>
+</details>
+<details class="member">
+  <summary><code>obj.nLay   (default: 0)</code></summary>
+  <pre class="help">number of layers (1 = half-space)</pre>
+</details>
+<details class="member">
+  <summary><code>obj.omega0</code></summary>
+  <pre class="help">isoFreq reference velocity [km/s]; [] = max of each call's velRange</pre>
+</details>
+<details class="member">
+  <summary><code>obj.scanMode</code></summary>
+  <pre class="help">'isoWavevec' | 'isoFreq'</pre>
 </details>
 </div>
 
@@ -2423,6 +2634,156 @@
 </div>
 
 </article>
+<article class="klass" id="ritz-zgvnewton">
+  <h3>ZgvNewton <span class="kind">value class</span></h3>
+  <pre class="help klass-help">ZgvNewton — Newton refinement of zero-group-velocity (ZGV) points of a free plate.
+ 
+    Solves, for real k, real ω and a unit vector u,
+        (k² L2 + k L1 + L0 − ω² M) u = 0            (the plate's Ritz eigenproblem)
+        uᴴ (2k L2 + L1) u            = 0            (group velocity along k is zero)
+        uᴴ u                         = 1
+    by Newton's method on p = [u; k; ω²] with the bordered Jacobian and the complex
+    correction β of Lu &amp; Su, which keeps k and ω² real. Locally quadratic; needs no mode
+    number, so it does not care which branch is which at a crossing.
+    L2, L0, M real symmetric (or Hermitian), L1 Hermitian (it carries the i): the
+    operator of RitzSolverLamb.kPolynomial.
+ 
+    Adapted from GEWtool's utilities/ZGVNewtonBeta.m (v2.1.1) by Daniel A. Kiefer; the
+    algorithm was designed by Bor Plestenjak. Differences from the original: the operator
+    sign convention (GULIWERR's L1 already carries the i, ω² enters with a minus sign), the
+    unknowns are scaled by the seed (k/k0, ω²/ω0²) so one tolerance fits every plate and
+    unit system, an ill-conditioned or non-finite Newton step stops the iteration as not
+    converged, and the eigenvector seed comes from the eigenproblem at k0 (seed method)
+    rather than from an SVD.
+    Reference: D. A. Kiefer, B. Plestenjak, H. Gravenkamp, C. Prada, "Computing
+    zero-group-velocity points in anisotropic elastic waveguides: Globally and locally
+    convergent methods", J. Acoust. Soc. Am. 153(2), 1386-1398 (2023),
+    doi:10.1121/10.0017252.
+ 
+    GEWtool licence (applies to the adapted parts of this file):
+    ISC License
+ 
+    Copyright (c) 2022-2026 Daniel A. Kiefer
+ 
+    Permission to use, copy, modify, and/or distribute this software for any
+    purpose with or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+ 
+    THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+    REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+    AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+    INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+    LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+    OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+    PERFORMANCE OF THIS SOFTWARE.
+ 
+ % GuliweRR v6.0</pre>
+  <h4>Properties</h4>
+<div class="members"><details class="member">
+  <summary><code>ZgvNewton.HERM_TOL   (default: 1e-10)</code></summary>
+  <pre class="help">largest relative anti-Hermitian part accepted in L2, L1, L0, M</pre>
+</details>
+<details class="member">
+  <summary><code>ZgvNewton.KMIN_REL   (default: 0.0001)</code></summary>
+  <pre class="help">k below KMIN_REL*k0 = a cut-off (k -&gt; 0), not a ZGV point (GEWtool default)</pre>
+</details>
+<details class="member">
+  <summary><code>ZgvNewton.MAX_STEPS   (default: 10)</code></summary>
+  <pre class="help">Newton steps (GEWtool default)</pre>
+</details>
+<details class="member">
+  <summary><code>ZgvNewton.RCOND_MIN   (default: 1e-15)</code></summary>
+  <pre class="help">a Jacobian with rcond below this stops the iteration</pre>
+</details>
+<details class="member">
+  <summary><code>ZgvNewton.TOL   (default: 1e-14)</code></summary>
+  <pre class="help">residual tolerance, relative to ||[L0 L1 L2 M]||_F of the scaled operator (GEWtool default)</pre>
+</details>
+</div>
+<h4>Methods</h4>
+<div class="members"><details class="member">
+  <summary><code>obj = ZgvNewton()</code></summary>
+  <pre class="help">ZgvNewton — Newton refinement of zero-group-velocity (ZGV) points of a free plate.
+ 
+    Solves, for real k, real ω and a unit vector u,
+        (k² L2 + k L1 + L0 − ω² M) u = 0            (the plate's Ritz eigenproblem)
+        uᴴ (2k L2 + L1) u            = 0            (group velocity along k is zero)
+        uᴴ u                         = 1
+    by Newton's method on p = [u; k; ω²] with the bordered Jacobian and the complex
+    correction β of Lu &amp; Su, which keeps k and ω² real. Locally quadratic; needs no mode
+    number, so it does not care which branch is which at a crossing.
+    L2, L0, M real symmetric (or Hermitian), L1 Hermitian (it carries the i): the
+    operator of RitzSolverLamb.kPolynomial.
+ 
+    Adapted from GEWtool's utilities/ZGVNewtonBeta.m (v2.1.1) by Daniel A. Kiefer; the
+    algorithm was designed by Bor Plestenjak. Differences from the original: the operator
+    sign convention (GULIWERR's L1 already carries the i, ω² enters with a minus sign), the
+    unknowns are scaled by the seed (k/k0, ω²/ω0²) so one tolerance fits every plate and
+    unit system, an ill-conditioned or non-finite Newton step stops the iteration as not
+    converged, and the eigenvector seed comes from the eigenproblem at k0 (seed method)
+    rather than from an SVD.
+    Reference: D. A. Kiefer, B. Plestenjak, H. Gravenkamp, C. Prada, "Computing
+    zero-group-velocity points in anisotropic elastic waveguides: Globally and locally
+    convergent methods", J. Acoust. Soc. Am. 153(2), 1386-1398 (2023),
+    doi:10.1121/10.0017252.
+ 
+    GEWtool licence (applies to the adapted parts of this file):
+    ISC License
+ 
+    Copyright (c) 2022-2026 Daniel A. Kiefer
+ 
+    Permission to use, copy, modify, and/or distribute this software for any
+    purpose with or without fee is hereby granted, provided that the above
+    copyright notice and this permission notice appear in all copies.
+ 
+    THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+    REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+    AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+    INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+    LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+    OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+    PERFORMANCE OF THIS SOFTWARE.
+ 
+ % GuliweRR v6.0</pre>
+</details>
+<details class="member">
+  <summary><code>[u0, omegaSeed] = ZgvNewton.seedVector(L2, L1, L0, M, k0, omega0)</code></summary>
+  <pre class="help">% Seed vector: the eigenvector at k0 whose eigenvalue is nearest omega0²
+ % &gt;&gt; [u0, omegaSeed] = ZgvNewton.seedVector(L2, L1, L0, M, k0, omega0)
+ %
+ % OUTPUT: u0        .. unit eigenvector
+ %         omegaSeed .. its angular frequency at k0
+ %
+ % The plate's own eigenproblem at k0 (a point on the dispersion surface), not
+ % GEWtool's right singular vector of A(k0, ω0): both pick the mode nearest the
+ % seed, but the eigenvector is the exact one of a nearby point of the branch.</pre>
+</details>
+<details class="member">
+  <summary><code>[k, omega, u, isConverged, nSteps] = ZgvNewton.solve(L2, L1, L0, M, k0, omega0, u0)</code></summary>
+  <pre class="help">% Newton iteration for one ZGV point from a seed (k0, omega0, u0)
+ % &gt;&gt; [k, omega, u, isConverged, nSteps] = ZgvNewton.solve(L2, L1, L0, M, k0, omega0, u0)
+ %
+ % INPUT:  1.-4. L2, L1, L0, M .. [n x n] operator matrices (see the class header)
+ %         5. k0     .. seed wavevector (real, &gt; 0)
+ %         6. omega0 .. seed angular frequency (real, &gt; 0), same units as the
+ %                      operator: (k² L2 + k L1 + L0) u = ω² M u
+ %  (opt)  7. u0     .. seed vector [n x 1]; default (omitted or []): the
+ %                      eigenvector of ZgvNewton.seedVector, and omega0 is then
+ %                      replaced by that eigenvector's own frequency
+ % OUTPUT: k, omega   .. the ZGV point; NaN when not converged
+ %         u          .. unit vector there (NaN when not converged)
+ %         isConverged.. residual below TOL, finite steps, Jacobian regular there
+ %                       (rcond &gt;= RCOND_MIN: an isolated ZGV), k &gt;= KMIN_REL*k0
+ %         nSteps     .. Newton steps taken
+ %
+ % Errors ZgvNewton:solve:nonHermitian when an operator matrix is not Hermitian
+ % to HERM_TOL: the complex correction β and the group-velocity row assume a
+ % lossless (Hermitian) problem, and a non-Hermitian one would need GEWtool's
+ % ZGVNewtonComplex, not ported.</pre>
+</details>
+</div>
+
+</article>
 <article class="klass" id="ritz-gammamatrix">
   <h3>GammaMatrix <span class="kind">value class</span></h3>
   <pre class="help klass-help">GammaMatrix — stiffness (K) and mass (M) matrices for the Ritz-Rayleigh solver.
@@ -2593,156 +2954,6 @@
  %   (:,:,:,1) = dK0/dc  — factor 1/dd1^2  (= 1 since dd1=1)
  %   (:,:,:,2) = dK1/dc  — factor 1/(dd1*dd2/2)
  %   (:,:,:,3) = dK2/dc  — factor 1/(dd2/2)^2</pre>
-</details>
-</div>
-
-</article>
-<article class="klass" id="ritz-zgvnewton">
-  <h3>ZgvNewton <span class="kind">value class</span></h3>
-  <pre class="help klass-help">ZgvNewton — Newton refinement of zero-group-velocity (ZGV) points of a free plate.
- 
-    Solves, for real k, real ω and a unit vector u,
-        (k² L2 + k L1 + L0 − ω² M) u = 0            (the plate's Ritz eigenproblem)
-        uᴴ (2k L2 + L1) u            = 0            (group velocity along k is zero)
-        uᴴ u                         = 1
-    by Newton's method on p = [u; k; ω²] with the bordered Jacobian and the complex
-    correction β of Lu &amp; Su, which keeps k and ω² real. Locally quadratic; needs no mode
-    number, so it does not care which branch is which at a crossing.
-    L2, L0, M real symmetric (or Hermitian), L1 Hermitian (it carries the i): the
-    operator of RitzSolverLamb.kPolynomial.
- 
-    Adapted from GEWtool's utilities/ZGVNewtonBeta.m (v2.1.1) by Daniel A. Kiefer; the
-    algorithm was designed by Bor Plestenjak. Differences from the original: the operator
-    sign convention (GULIWERR's L1 already carries the i, ω² enters with a minus sign), the
-    unknowns are scaled by the seed (k/k0, ω²/ω0²) so one tolerance fits every plate and
-    unit system, an ill-conditioned or non-finite Newton step stops the iteration as not
-    converged, and the eigenvector seed comes from the eigenproblem at k0 (seed method)
-    rather than from an SVD.
-    Reference: D. A. Kiefer, B. Plestenjak, H. Gravenkamp, C. Prada, "Computing
-    zero-group-velocity points in anisotropic elastic waveguides: Globally and locally
-    convergent methods", J. Acoust. Soc. Am. 153(2), 1386-1398 (2023),
-    doi:10.1121/10.0017252.
- 
-    GEWtool licence (applies to the adapted parts of this file):
-    ISC License
- 
-    Copyright (c) 2022-2026 Daniel A. Kiefer
- 
-    Permission to use, copy, modify, and/or distribute this software for any
-    purpose with or without fee is hereby granted, provided that the above
-    copyright notice and this permission notice appear in all copies.
- 
-    THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
-    REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
-    AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
-    INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
-    LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
-    OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
-    PERFORMANCE OF THIS SOFTWARE.
- 
- % GuliweRR v6.0</pre>
-  <h4>Properties</h4>
-<div class="members"><details class="member">
-  <summary><code>ZgvNewton.HERM_TOL   (default: 1e-10)</code></summary>
-  <pre class="help">largest relative anti-Hermitian part accepted in L2, L1, L0, M</pre>
-</details>
-<details class="member">
-  <summary><code>ZgvNewton.KMIN_REL   (default: 0.0001)</code></summary>
-  <pre class="help">k below KMIN_REL*k0 = a cut-off (k -&gt; 0), not a ZGV point (GEWtool default)</pre>
-</details>
-<details class="member">
-  <summary><code>ZgvNewton.MAX_STEPS   (default: 10)</code></summary>
-  <pre class="help">Newton steps (GEWtool default)</pre>
-</details>
-<details class="member">
-  <summary><code>ZgvNewton.RCOND_MIN   (default: 1e-15)</code></summary>
-  <pre class="help">a Jacobian with rcond below this stops the iteration</pre>
-</details>
-<details class="member">
-  <summary><code>ZgvNewton.TOL   (default: 1e-14)</code></summary>
-  <pre class="help">residual tolerance, relative to ||[L0 L1 L2 M]||_F of the scaled operator (GEWtool default)</pre>
-</details>
-</div>
-<h4>Methods</h4>
-<div class="members"><details class="member">
-  <summary><code>obj = ZgvNewton()</code></summary>
-  <pre class="help">ZgvNewton — Newton refinement of zero-group-velocity (ZGV) points of a free plate.
- 
-    Solves, for real k, real ω and a unit vector u,
-        (k² L2 + k L1 + L0 − ω² M) u = 0            (the plate's Ritz eigenproblem)
-        uᴴ (2k L2 + L1) u            = 0            (group velocity along k is zero)
-        uᴴ u                         = 1
-    by Newton's method on p = [u; k; ω²] with the bordered Jacobian and the complex
-    correction β of Lu &amp; Su, which keeps k and ω² real. Locally quadratic; needs no mode
-    number, so it does not care which branch is which at a crossing.
-    L2, L0, M real symmetric (or Hermitian), L1 Hermitian (it carries the i): the
-    operator of RitzSolverLamb.kPolynomial.
- 
-    Adapted from GEWtool's utilities/ZGVNewtonBeta.m (v2.1.1) by Daniel A. Kiefer; the
-    algorithm was designed by Bor Plestenjak. Differences from the original: the operator
-    sign convention (GULIWERR's L1 already carries the i, ω² enters with a minus sign), the
-    unknowns are scaled by the seed (k/k0, ω²/ω0²) so one tolerance fits every plate and
-    unit system, an ill-conditioned or non-finite Newton step stops the iteration as not
-    converged, and the eigenvector seed comes from the eigenproblem at k0 (seed method)
-    rather than from an SVD.
-    Reference: D. A. Kiefer, B. Plestenjak, H. Gravenkamp, C. Prada, "Computing
-    zero-group-velocity points in anisotropic elastic waveguides: Globally and locally
-    convergent methods", J. Acoust. Soc. Am. 153(2), 1386-1398 (2023),
-    doi:10.1121/10.0017252.
- 
-    GEWtool licence (applies to the adapted parts of this file):
-    ISC License
- 
-    Copyright (c) 2022-2026 Daniel A. Kiefer
- 
-    Permission to use, copy, modify, and/or distribute this software for any
-    purpose with or without fee is hereby granted, provided that the above
-    copyright notice and this permission notice appear in all copies.
- 
-    THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
-    REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
-    AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
-    INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
-    LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
-    OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
-    PERFORMANCE OF THIS SOFTWARE.
- 
- % GuliweRR v6.0</pre>
-</details>
-<details class="member">
-  <summary><code>[u0, omegaSeed] = ZgvNewton.seedVector(L2, L1, L0, M, k0, omega0)</code></summary>
-  <pre class="help">% Seed vector: the eigenvector at k0 whose eigenvalue is nearest omega0²
- % &gt;&gt; [u0, omegaSeed] = ZgvNewton.seedVector(L2, L1, L0, M, k0, omega0)
- %
- % OUTPUT: u0        .. unit eigenvector
- %         omegaSeed .. its angular frequency at k0
- %
- % The plate's own eigenproblem at k0 (a point on the dispersion surface), not
- % GEWtool's right singular vector of A(k0, ω0): both pick the mode nearest the
- % seed, but the eigenvector is the exact one of a nearby point of the branch.</pre>
-</details>
-<details class="member">
-  <summary><code>[k, omega, u, isConverged, nSteps] = ZgvNewton.solve(L2, L1, L0, M, k0, omega0, u0)</code></summary>
-  <pre class="help">% Newton iteration for one ZGV point from a seed (k0, omega0, u0)
- % &gt;&gt; [k, omega, u, isConverged, nSteps] = ZgvNewton.solve(L2, L1, L0, M, k0, omega0, u0)
- %
- % INPUT:  1.-4. L2, L1, L0, M .. [n x n] operator matrices (see the class header)
- %         5. k0     .. seed wavevector (real, &gt; 0)
- %         6. omega0 .. seed angular frequency (real, &gt; 0), same units as the
- %                      operator: (k² L2 + k L1 + L0) u = ω² M u
- %  (opt)  7. u0     .. seed vector [n x 1]; default (omitted or []): the
- %                      eigenvector of ZgvNewton.seedVector, and omega0 is then
- %                      replaced by that eigenvector's own frequency
- % OUTPUT: k, omega   .. the ZGV point; NaN when not converged
- %         u          .. unit vector there (NaN when not converged)
- %         isConverged.. residual below TOL, finite steps, Jacobian regular there
- %                       (rcond &gt;= RCOND_MIN: an isolated ZGV), k &gt;= KMIN_REL*k0
- %         nSteps     .. Newton steps taken
- %
- % Errors ZgvNewton:solve:nonHermitian when an operator matrix is not Hermitian
- % to HERM_TOL: the complex correction β and the group-velocity row assume a
- % lossless (Hermitian) problem, and a non-Hermitian one would need GEWtool's
- % ZGVNewtonComplex, not ported.</pre>
 </details>
 </div>
 
@@ -7384,7 +7595,11 @@
  % rather than needing a second sliced loop variable.
  %
  % outCell is seeded from inCell and then both read and written at the
- % loop index — a plain sliced variable, which is what `parfor` requires.</pre>
+ % loop index — a plain sliced variable, which is what `parfor` requires.
+ %
+ % Parallel items run deferred (OnceWarning): each starts from the client's
+ % warning state, and a "once per session" warning raised on a worker is
+ % issued once by the client after the loop, not once per pool worker.</pre>
 </details>
 <details class="member">
   <summary><code>sha = CalcCommon.gitCommit()</code></summary>
@@ -8686,7 +8901,7 @@
  %       REFINEMENT from the tracked theta* rather than 2P further full sagittal scans.
  %     PASS 3, the pulse-echo phase-velocity and bulk-modulus channels -- direct
  %       evaluation plus a central difference, no association, no tracking.
- %   Then it promotes the rebound association (and, under the "chained" anchor policy,
+ %   Then it promotes the rebound association (and, under the non-default "chained" anchor policy,
  %   the updated anchors) to the live state ONLY when the pooled cost improved, so a
  %   rejected trial step cannot corrupt the tracking.
  %
@@ -8722,8 +8937,8 @@
  % GuliweRR v6.0</pre>
   <h4>Properties</h4>
 <div class="members"><details class="member">
-  <summary><code>obj.anchorPolicy   (default: 'chained')</code></summary>
-  <pre class="help">'fixed' | 'chained'</pre>
+  <summary><code>obj.anchorPolicy   (default: 'fixed')</code></summary>
+  <pre class="help">'fixed' | 'chained'. 'fixed' (default): a chained anchor lets a pseudo-SAW identity drift onto a neighbouring near-degenerate mode and stay there (Cu(001), 5-10 % guess: up to 2.7 % in C44, 0.21 % with 'fixed'); Rayleigh and limiting points recover the same with either</pre>
 </details>
 <details class="member">
   <summary><code>obj.association   (default: ModeAssociation)</code></summary>
@@ -8813,7 +9028,7 @@
  %                             analysis shared by every dataset)
  %        5. invertedLayerNo .. index of the layer whose elasticity is inverted;
  %                             SHARED across every dataset (same layer position)
- % Name-Value: AnchorPolicy ('fixed'|'chained', default 'chained'),
+ % Name-Value: AnchorPolicy ('fixed'|'chained', default 'fixed'),
  %             RebindVelocityWindow (default 1.0 km/s),
  %             IncludePseudoSAW (default: the sensitivity's; an explicit value
  %                 must equal it -- see the property),
@@ -9599,9 +9814,9 @@
  %                         or empty gobjects(1,0) if not drawn</pre>
 </details>
 <details class="member">
-  <summary><code>[hOut, hAx] = Vis.plotDispersionMap(sweepResult, omegaIdx, scaleMode, climRange, plotType, hAx)</code></summary>
+  <summary><code>[hOut, hAx] = Vis.plotDispersionMap(sweepResult, omegaIdx, scaleMode, climRange, plotType, hAx, polarRange)</code></summary>
   <pre class="help">% Plot a 2D (or 1D) dispersion map -- angle x wavelength/kParRange/omega0
- % &gt;&gt; [hOut, hAx] = plotDispersionMap(sweepResult, omegaIdx, scaleMode, climRange, plotType, hAx)
+ % &gt;&gt; [hOut, hAx] = plotDispersionMap(sweepResult, omegaIdx, scaleMode, climRange, plotType, hAx, polarRange)
  %
  % INPUT: 1. sweepResult .. one of four different result classes, dispatched
  %                          by isa() since their underlying data shapes are
@@ -9654,6 +9869,18 @@
  %                          plotted exactly as given, not mirrored to a full
  %                          circle
  %  (opt) 6. hAx          .. target axes (created fresh if omitted)
+ %  (opt) 7. polarRange   .. [aMin aMax kMin kMax]: with plotType 'polar', draw
+ %                          only the angles in [aMin aMax] [deg] and the
+ %                          kParRange samples in [kMin kMax] (Vis.plotPolarHeatmap's
+ %                          angRange/radRange; a NaN entry is that limit from the
+ %                          data). kParRange stays the true radius, so kMin above
+ %                          the smallest kParRange leaves an empty centre. The
+ %                          colour data are scaled on the WHOLE map before
+ %                          cropping ('log' stays normalised to the map's own
+ %                          peak, 'linear' keeps the whole map's colour extent),
+ %                          so a crop never changes the colours. Default []
+ %                          (all); ignored for 'cartesian', where axis limits do
+ %                          the same job, and for the scatter/line cases
  % OUTPUT: hOut .. scatter/pcolor/line handle, whichever case applied
  %         hAx  .. axes used
  %
@@ -9957,9 +10184,9 @@
  % Columns are the requested directions. Default colormap ColormapRWB.</pre>
 </details>
 <details class="member">
-  <summary><code>[hOut, hAx] = Vis.plotPolarHeatmap(angles, radius, C, hAx)</code></summary>
+  <summary><code>[hOut, hAx] = Vis.plotPolarHeatmap(angles, radius, C, hAx, angRange, radRange)</code></summary>
   <pre class="help">% Draw a 2D angle x radius heatmap in polar form, on ordinary Cartesian axes
- % &gt;&gt; [hOut, hAx] = plotPolarHeatmap(angles, radius, C, hAx)
+ % &gt;&gt; [hOut, hAx] = plotPolarHeatmap(angles, radius, C, hAx, angRange, radRange)
  %
  % INPUT: 1. angles .. [nAngles x 1] angles [deg] -- plotted exactly as
  %                     given, NOT mirrored/extended to a full circle. Pass
@@ -9973,9 +10200,33 @@
  %                     plain axes(), not polaraxes(): the latter cannot host
  %                     pcolor/surf in any current MATLAB release (see
  %                     docs/reference/architecture/visual.md).
+ %  (opt) 5. angRange .. [lo hi] [deg]: draw only the angle samples inside it
+ %                     (inclusive); a NaN entry is that limit from the data.
+ %                     Default [] (all angles)
+ %  (opt) 6. radRange .. [lo hi]: the same for the radius samples. The radius
+ %                     stays the true radius (no re-basing), so lo above the
+ %                     smallest radius leaves an empty centre. Default [] (all)
  % OUTPUT: hOut .. pcolor handle
  %         hAx  .. axes used (axis 'equal' and 'off' -- the hand-drawn grid
- %                 replaces the default x/y ticks)
+ %                 replaces the default x/y ticks; x/y limits fixed to the
+ %                 drawn cells, grid and labels plus a margin, since auto
+ %                 limits leave text out and cut the outer labels)
+ %
+ % A range that is inverted, or keeps fewer than 2 samples of an axis that has
+ % more, errors (Vis:plotPolarHeatmap:invalidRange / :rangeTooNarrow). The grid
+ % (rings, spokes, labels) covers exactly the drawn ranges; when the radius is
+ % cropped from below, the innermost ring marks the inner edge and the spokes
+ % start there. A caller that crops must scale the colour data of the WHOLE map
+ % first, so cropping never changes the colours (Vis.plotDispersionMap does).
+ %
+ % Angle edges: the outer cell edges sit ON the first/last angle, so the wedge
+ % never reaches past the swept range (Vis.pcolorCenteredGrid alone would put
+ % them half a step beyond). Exception: angles that go round the full circle
+ % -- the gap from the last angle back to the first (360 - span) is no larger
+ % than the largest step -- are drawn as one closed 360 deg disc, the
+ % wrap-round gap split between the two end cells (for a repeated end angle
+ % such as 0:30:360, the end cells stop at 0 and 360), so the disc has neither
+ % a seam nor an overlap.
  %
  % Colour scaling (log/linear), colormap, clim and colorbar are left to the
  % CALLER: this replaces only the pcolor + axis-decoration half of a Cartesian
@@ -12756,9 +13007,17 @@
  % plotting function.
  %
  % In 'polar' view the map is drawn in Cartesian X/Y (pol2cart of angle and
- % kParRange): a click is converted back with cart2pol, the crosshair is placed
- % with pol2cart, and the angle/kParRange range fields do not apply (they are
- % disabled; the colour range still applies).
+ % kParRange): a click is converted back with cart2pol and the crosshair is
+ % placed with pol2cart. The angle/kParRange range fields act there too, by
+ % cropping the drawn DATA rather than setting axis limits (the axes hold X/Y):
+ % the angle range draws only that wedge, the kParRange range only that annulus
+ % (kParRange stays the true radius, so a kParRange minimum above the data's
+ % leaves an empty centre), each with its grid lines and labels, and the axes
+ % fit what is drawn. A blank field is that limit from the data; an inverted
+ % pair is ignored, as in the Cartesian view. The colour range applies as usual
+ % and does not move under a crop (the log scale stays normalised to the whole
+ % map's peak). The field values carry over a cartesian &lt;-&gt; polar switch, and
+ % setAxisRange works in both views. A click snaps to the shown samples only.
  %
  % Click-to-select fires OnPointSelected(angle, kParVal) directly from the
  % clicked point -- simpler than AngSweepViewerGUI's own nearest-angle-
@@ -12805,10 +13064,11 @@
 </details>
 <details class="member">
   <summary><code>obj.applyAxisRange()</code></summary>
-  <pre class="help">% Apply the angle/kParRange/colour range fields to the map axes
+  <pre class="help">% Apply the angle/kParRange/colour range fields to the map
  % &gt;&gt; applyAxisRange(obj)
- % In polar view only the colour range: the axes hold pol2cart X/Y, not
- % (angle, kParRange).</pre>
+ % Cartesian view: axis limits. Polar view: the axes hold pol2cart X/Y,
+ % so the map is redrawn cropped to the angle/kParRange fields (the
+ % crosshair kept if its point is still shown); colour limits in both.</pre>
 </details>
 <details class="member">
   <summary><code>obj.dispatchPointSelected(angle, kParVal)</code></summary>
@@ -12827,7 +13087,9 @@
 </details>
 <details class="member">
   <summary><code>obj.onGraphChanged()</code></summary>
-  <pre class="help">% Redraw the map for the currently selected scale/plot-type
+  <pre class="help">% Redraw the map for the currently selected scale/plot-type: the
+ % colour range re-defaulted from the fresh draw, the angle/kParRange
+ % fields kept and applied in the new view
  % &gt;&gt; onGraphChanged(obj)</pre>
 </details>
 <details class="member">
@@ -12860,7 +13122,11 @@
  % &gt;&gt; setAxisRange(obj, axisName, lims)    e.g. setAxisRange(obj, 'y', [NaN 7])
  %
  % axisName 'x' | 'y' | 'c'; lims [lo hi], a NaN
- % entry keeps that limit, [] keeps both -- see GuiCommon.setAxisRange</pre>
+ % entry keeps that limit, [] keeps both -- see GuiCommon.setAxisRange.
+ % Works in both views: 'x'/'y' are the angle/kParRange fields, applied as
+ % axis limits (Cartesian) or as the polar crop. A kept limit whose field
+ % is blank comes from the axes in the Cartesian view and from the data in
+ % polar view (the polar axes' limits are X/Y, not angle/kParRange).</pre>
 </details>
 <details class="member">
   <summary><code>obj.show()</code></summary>
@@ -13521,6 +13787,27 @@
  % ('shapeComponent' | 'shapeRgb' | 'shapeKey') tells the sets apart
  % for anything searching the panel, e.g. findobj(..., 'Tag', 'shapeComponent')
  % &gt;&gt; ax = GuiCommon.fixedUiaxes(pnl, pos, visible, tag)</pre>
+</details>
+<details class="member">
+  <summary><code>s = GuiCommon.formatNumber(x)</code></summary>
+  <pre class="help">% A number as the short, readable text of a viewer label: 4 significant
+ % digits, never an exponent in the everyday range, trailing zeros dropped
+ % &gt;&gt; s = GuiCommon.formatNumber(x)
+ %
+ % INPUT: 1. x .. real scalar
+ % OUTPUT: s .. char row, e.g. 10000 -&gt; '10000', 3500 -&gt; '3500', 12.5 -&gt; '12.5',
+ %              0.0025 -&gt; '0.0025', 3 -&gt; '3'
+ %
+ % sprintf('%.4g') alone gives '1e+04' for 10000 (it switches to an exponent
+ % once the value needs more than 4 integer digits), which is how a
+ % wavelength of 10000 used to read in the dropdowns. Here the value is
+ % rounded to 4 significant digits and written out in full for
+ % 1e-4 &lt;= |x| &lt; 1e7; outside that range (and for Inf/NaN) the compact
+ % '%.4g' form is kept, since a fixed-point string would be unreadable.
+ % The rounding goes through sprintf('%.3e'), a C-printf rounding the Julia
+ % twin (guiFormatNumber) shares, so both languages print identical strings.
+ % The unit is not this function's business: wavelengths are in whatever
+ % unit realThickness was given in.</pre>
 </details>
 <details class="member">
   <summary><code>GuiCommon.greyDropdownItem(dd, itemData)</code></summary>

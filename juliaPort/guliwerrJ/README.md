@@ -67,7 +67,8 @@ Julia's thread pool is a **process-start flag**, not something acquired at runti
 MATLAB's `parpool` is. **Always start Julia with `-t auto` (or `-t N`)** — a session
 started without it silently runs everything single-threaded, correctly but slowly, which
 is a much harder bug to notice than a crash. `Threads.nthreads() > 1` is worth checking
-once per session.
+once per session. `-t auto` takes every core: when other runs share the machine, give each run
+its share of the free cores instead (`juliaPort/docsJ/largeCalculationsJ.md` §7).
 
 The corresponding hazard: Julia does **not** stop you from writing the same shared, mutable
 field from two threads at once (unlike MATLAB's `parfor`, which refuses to compile such a
@@ -76,11 +77,15 @@ anything that parallelises over a sweep axis. For batches of many independent sw
 processes scale better than threads: `juliaPort/docsJ/largeCalculationsJ.md`.
 
 **BLAS backend.** On macOS 13.4+ the package points libblastrampoline at Apple
-Accelerate when it loads (`src/core/BlasBackend.jl`); elsewhere it stays on OpenBLAS.
+Accelerate when it loads (`src/core/BlasBackend.jl`); on an Intel CPU with MKL.jl installed
+it switches to MKL; elsewhere it stays on OpenBLAS.
 `blasBackend()` reports which; `GULIWERRJ_BLAS=openblas` opts out. `BLAS.set_num_threads`
 does not reach Accelerate, whose single-thread switch is per OS thread, so threaded loops
 pin it per task with `with_task_blas_single` inside `with_blas_threads(1)`. Results differ
-from OpenBLAS at round-off level (`juliaPort/docsJ/matlabVsJuliaJ.md` §3.4).
+from OpenBLAS at round-off level (`juliaPort/docsJ/matlabVsJuliaJ.md` §3.4). On OpenBLAS,
+use Julia 1.13.4 or newer: the OpenBLAS_jll of 1.13.0–1.13.3 has an allocator lock that stops
+threads scaling at ~8, and the package warns once at load if it finds it
+(`juliaPort/docsJ/pitfallsJ.md` jNUM7).
 
 ## Package layout
 

@@ -37,6 +37,7 @@ export GreenSexticPrepass, green_sextic_prepass, green_layer_setup, green_layers
 
 include("GreenSolver.jl")
 export calc_traction_cols, calc_gfull_from_partial_waves, build_bc_matrix,
-       green_component, green_gfull, DISP_FIELD_NDEPTH, DISP_FIELD_MAX_DEPTH, GREEN_CHUNK
+       green_component, green_gfull, GreenSetup, green_setup,
+       DISP_FIELD_NDEPTH, DISP_FIELD_MAX_DEPTH, GREEN_CHUNK
 
 end # module Green

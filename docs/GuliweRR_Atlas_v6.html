@@ -403,14 +403,15 @@ vSAW  = sweep.sawVelMap{1}(1);          % km/s</code></pre>
         <table>
           <thead><tr><th>Calculation</th><th>MATLAB</th><th>Julia</th><th>Julia faster by</th></tr></thead>
           <tbody>
-            <tr><td>Green's function, one direction, half-space (1579 velocities), one thread</td><td>64 ms</td><td>2.4 ms</td><td>26×</td></tr>
-            <tr><td>Ritz, one angle, half-space, one thread</td><td>27 ms</td><td>5 ms</td><td>5×</td></tr>
-            <tr><td>Ritz, one angle, 4-layer (111) stack (one large complex eigenproblem), one thread</td><td>790 ms</td><td>550 ms</td><td>1.4×</td></tr>
-            <tr><td>Layered 2D sweep, <code>'full'</code> (Green + Ritz), 60 points, parallel</td><td>41 s</td><td>2.4 s</td><td>17×</td></tr>
+            <tr><td>Green's function, one direction, half-space Ni(110) (1579 velocities)</td><td>27 ms</td><td>1.7 ms</td><td>16×</td></tr>
+            <tr><td>Ritz eigen-solver alone, one angle, half-space Ni(111)</td><td>6.0 ms</td><td>3.1 ms</td><td>1.9×</td></tr>
+            <tr><td>Ritz, the same angle as a whole (solver, classification, bookkeeping)</td><td>29.5 ms</td><td>4.3 ms</td><td>6.9×</td></tr>
+            <tr><td>Film sweep, Al substrate with a 200&nbsp;nm Cu film, 140 wavelengths, Ritz only (tutorial 6)</td><td>6.0 s</td><td>1.9 s</td><td>3.1×</td></tr>
+            <tr><td>Complete elasticity inversion, Cu(001) (tutorial 9)</td><td>9.1 s</td><td>2.4 s</td><td>3.9×</td></tr>
           </tbody>
         </table>
       </div>
-      <p style="color:var(--ink-faint); font-size:.9rem;">Indicative: best of repeated runs on one Apple-silicon machine that was not otherwise idle. The Julia version runs its linear algebra on Apple's Accelerate library on macOS and on OpenBLAS elsewhere, so the factors will differ on other hardware. The gain is largest for Green's function, on one thread and in parallel sweeps alike, where many small solves dominate. Ritz gains a solid factor on simple cases, but little where one large complex eigenproblem dominates, as for the low-symmetry (111) stack.</p>
+      <p style="color:var(--ink-faint); font-size:.9rem;">Indicative: one thread, best of repeated runs on one Apple-silicon laptop. Julia runs its linear algebra on Apple's Accelerate library on macOS, on Intel MKL on Intel CPUs when MKL.jl is installed, and on OpenBLAS otherwise, so the factors will differ on other hardware. The gain is largest for Green's function and for everything around the Ritz eigen-solve (classification, assembly, bookkeeping), where many small steps dominate. The eigen-solve itself is dominated by the linear-algebra library and gains only about a factor of two. Parallel sweeps scale further in Julia; see <code>juliaPort/docsJ/matlabVsJuliaJ.md</code>.</p>
 
       <h4>Same results</h4>
       <p>Every calculation module of the Julia version is tested against values dumped from MATLAB (golden tests). On the test fixtures, single solves agree to 1e-8 relative or better (mostly far better), whole sweeps to 1e-6, and the surface-wave classification accepts and rejects the same peaks. A change to MATLAB results is ported to Julia and re-verified before either version is published.</p>

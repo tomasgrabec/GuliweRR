@@ -134,7 +134,7 @@ Vis.plotSensitivitySpectrum(sensitivity);
 
 %% Step 5 -- run the inversion
 % Name-Value options (all optional): 'Stepwise' (true: grow the optimised set one
-% combination at a time | false: all at once), 'AnchorPolicy' ('chained' | 'fixed'),
+% combination at a time | false: all at once), 'AnchorPolicy' ('fixed' | 'chained'),
 % 'IncludePseudoSAW' (true), 'PseudoSAWRefinement' ('green' | 'none').
 inversion = Inv.elasticity(strGuess, measured, association, sensitivity, invertedLayerNo);
 inversion = inversion.calc();
@@ -150,11 +150,13 @@ fprintf('\nFinal cost function value: %.4g (RMSE %.4f km/s, noise floor %.4f km/
     sqrt(inversion.result.costFunctionValue/inversion.result.nDataPoints), noiseSigma);
 
 %% Step 5b -- second pass, restarted from the recovered constants
-% From a far guess, Step 3 matches some measured points to the wrong branch, and
-% the fit then stops short of the true minimum (RMSE well above the noise).
-% Re-running the forward sweep and the association at the first result, then
-% inverting again, corrects those matches. Do the same with real data: repeat
-% until the constants stop changing and the RMSE reaches the noise level.
+% From a far guess, Step 3 can match some measured points -- pseudo-SAW points
+% above all -- to a neighbouring mode, and the fit then converges to constants
+% that fit those matches (here C44 about 1.5 sigma off, RMSE just above the
+% noise). Re-running the forward sweep and the association at the first result,
+% then inverting again, corrects those matches. Do the same with real data: repeat
+% until the constants stop changing and the RMSE reaches the noise level
+% (docs/pitfalls.md, OTH6).
 vecPass1 = inversion.result.voigtElasticVec(:)';
 strPass2 = Structure(Material(ElastConsts(vecPass1, symmNo), cuRho, dirMat), calcParams, 'cuPass2', 500);
 sweepPass2 = Calc.angSweepHS(strPass2, angleGrid, calcMode, retentionLevel);

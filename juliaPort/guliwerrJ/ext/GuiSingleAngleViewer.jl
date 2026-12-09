@@ -724,11 +724,11 @@ function GuliwerrJ.singleAngleViewer(result::CalcIsofreqSingleLayered; fig = not
         guiEmptyAxis!(ax)
         scaleMode = scaleSymbols[state.modeMenu.i_selected[]]
         if scaleMode === :log
-            yLoBox.stored_string[] = "-5"
-            yHiBox.stored_string[] = "0"
+            guiSetBoxText!(yLoBox, "-5")
+            guiSetBoxText!(yHiBox, "0")
         else
-            yLoBox.stored_string[] = ""
-            yHiBox.stored_string[] = ""
+            guiSetBoxText!(yLoBox, "")
+            guiSetBoxText!(yHiBox, "")
         end
 
         ok, errMsg = true, ""

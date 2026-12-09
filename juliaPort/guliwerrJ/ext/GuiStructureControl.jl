@@ -253,28 +253,40 @@ function _gscBuildLayerPanel(parent, layers::Observable{Vector{LayerSpec}}, popu
 
     # ---- populate the widgets FROM layers[][idx], guarded against re-triggering the sync
     # listeners above (mirrors `populatePanelFromLayer`) -------------------------------------
+    # library menu item (1 = "custom") whose symmetry, density and constants equal a stored
+    # layer's within rounding (relative 1e-5) -- the stored LayerSpec does not remember which
+    # entry it came from; mirrors StructureControlGUI.matchLibraryRow
+    matchLibrary = function (layer)
+        for (i, e) in enumerate(libRows)
+            e.symmNo == layer.symmClassNo && length(e.consts) == length(layer.cij) &&
+                isapprox(e.rho, layer.rho; rtol = 1e-5) &&
+                isapprox(e.consts, layer.cij; rtol = 1e-5) && return i + 1
+        end
+        return 1
+    end
+
     populateFrom! = function (idx::Integer)
         (idx < 1 || idx > length(layers[])) && return
         layer = layers[][idx]
         populating[] = true
-        libraryMenu.i_selected[] = 1   # a stored layer may differ from any library entry
+        libraryMenu.i_selected[] = matchLibrary(layer)   # "custom" unless it equals a library entry
         hillToggle.active[] = false
         hillSource[] = nothing
         for r in 1:2, c in 1:3
-            dirMatBoxes[r, c].stored_string[] = string(layer.dirMat[r, c])
+            guiSetBoxText!(dirMatBoxes[r, c], string(layer.dirMat[r, c]))
         end
-        rhoBox.stored_string[] = string(layer.rho)
+        guiSetBoxText!(rhoBox, string(layer.rho))
         symmetryMenu.i_selected[] = layer.symmClassNo
         for r in 1:6, c in r:6
-            cijBoxes[r, c].stored_string[] = "0.0"
+            guiSetBoxText!(cijBoxes[r, c], "0.0")
         end
         for (i, p) in enumerate(IndepVoigtPositions(layer.symmClassNo))
-            cijBoxes[p[1], p[2]].stored_string[] = string(layer.cij[i])
+            guiSetBoxText!(cijBoxes[p[1], p[2]], string(layer.cij[i]))
         end
         isSubstrate = idx == 1
         depthLabel.text[] = isSubstrate ? "relDepth" : "realThickness [um]"
-        depthBox.stored_string[] = string(isSubstrate ? layer.relDepth : layer.realThickness)
-        legOrderBox.stored_string[] = string(layer.legOrder)
+        guiSetBoxText!(depthBox, string(isSubstrate ? layer.relDepth : layer.realThickness))
+        guiSetBoxText!(legOrderBox, string(layer.legOrder))
         populating[] = false
     end
 
@@ -282,7 +294,7 @@ function _gscBuildLayerPanel(parent, layers::Observable{Vector{LayerSpec}}, popu
     showElastConsts! = function (ec)
         symmetryMenu.i_selected[] = ec.symmClassNo
         for r in 1:6, c in r:6
-            cijBoxes[r, c].stored_string[] = string(ec.voigt[r, c])
+            guiSetBoxText!(cijBoxes[r, c], string(ec.voigt[r, c]))
         end
     end
 
@@ -309,7 +321,7 @@ function _gscBuildLayerPanel(parent, layers::Observable{Vector{LayerSpec}}, popu
         end
         e = libRows[i - 1]
         populating[] = true
-        rhoBox.stored_string[] = string(e.rho)
+        guiSetBoxText!(rhoBox, string(e.rho))
         showElastConsts!(ElastConsts(e.consts, e.symmNo))
         hillToggle.active[] && applyHillAverage!()
         populating[] = false

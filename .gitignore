@@ -14,8 +14,8 @@ results/
 # Data files
 *.mat
 
-# Julia: the package pins version bounds in Project.toml; Manifest.toml is per user
-juliaPort/guliwerrJ/Manifest.toml
+# Julia: juliaPort/guliwerrJ/Manifest.toml is committed (application convention) so every
+# checkout instantiates exactly the tested package versions.
 
 # macOS, Windows, VS Code
 .DS_Store

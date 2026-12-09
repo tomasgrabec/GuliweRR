@@ -91,8 +91,8 @@ function _psc_wave_surface_panels(fig, X::AbstractArray{<:Real,3}, Y::AbstractAr
     plts = Vector{Any}(undef, 3)
     for k in 1:3
         ax = Makie.Axis3(fig[1, k]; aspect = :data,
-                          xlabel = "x_1 (in-plane ref)", ylabel = "x_2 (in-plane)",
-                          zlabel = "x_3 (surface normal)", title = titles[k])
+                          xlabel = _texlabel("x_1 (in-plane ref)"), ylabel = _texlabel("x_2 (in-plane)"),
+                          zlabel = _texlabel("x_3 (surface normal)"), title = titles[k])
         plt = Makie.surface!(ax, X[:, :, k], Y[:, :, k], Z[:, :, k];
                               color = C[:, :, k], colormap = :viridis)
         Makie.Colorbar(fig[2, k], plt; vertical = false)
@@ -163,8 +163,8 @@ function GuliwerrJ.plotYoungsSurface(mater::Material, nTheta::Integer = 61,
     _, _, Xs, Ys, Zs, E = youngsSurfaceData(mater, nTheta, nPhi)
     fig = fig === nothing ? Makie.Figure() : fig
     ax = Makie.Axis3(fig[1, 1]; aspect = :data,
-                      xlabel = "x_1 (in-plane ref)", ylabel = "x_2 (in-plane)",
-                      zlabel = "x_3 (surface normal)", title = "Young's modulus [GPa]")
+                      xlabel = _texlabel("x_1 (in-plane ref)"), ylabel = _texlabel("x_2 (in-plane)"),
+                      zlabel = _texlabel("x_3 (surface normal)"), title = "Young's modulus [GPa]")
     plt = Makie.surface!(ax, Xs, Ys, Zs; color = E, colormap = :viridis)
     Makie.Colorbar(fig[1, 2], plt)
     return fig
@@ -238,10 +238,10 @@ function GuliwerrJ.plotGreenCurve(singleResult::Union{CalcSingleHS,CalcSingleLay
     visValidateChoice(scaleMode, (:log, :linear), "plotGreenCurve", "scaleMode")
     plotData, yLabel = scaleGreenData(absG, scaleMode, label)
     ax = _psc_new_axis(ax)
-    Makie.lines!(ax, velAxis, plotData; label = "|$label|")
+    Makie.lines!(ax, velAxis, plotData; label = _texlabel("|$label|"))
     ax.xlabel = "velocity [km/s]"
-    ax.ylabel = yLabel
-    ax.title = "Green's function curve ($label, angle = $(round(singleResult.angle, digits = 1)) deg)"
+    ax.ylabel = _texlabel(yLabel)
+    ax.title = _texlabel("Green's function curve ($label, angle = $(round(singleResult.angle, digits = 1)) deg)")
     return ax
 end
 
@@ -272,7 +272,7 @@ function GuliwerrJ.plotRitzSpectrumCurve(singleResult::Union{CalcSingleHS,CalcSi
         Makie.scatter!(ax, mv, yAt.(mv); color = :black, marker = :circle, markersize = 9)
     end
     ax.xlabel = "velocity [km/s]"
-    ax.ylabel = yLabel
+    ax.ylabel = _texlabel(yLabel)
     ax.title = "Ritz spectrum (angle = $(round(singleResult.angle, digits = 1)) deg)"
     return ax, (velAxis = velAxis, absS = absS, cands = cands)
 end
@@ -341,7 +341,7 @@ function GuliwerrJ.plotRitzModeCurve(singleResult::Union{CalcSingleHS,CalcSingle
                                                 linestyle = :dash)
     end
     ax.xlabel = "velocity [km/s]"
-    ax.ylabel = info.label
+    ax.ylabel = _texlabel(info.label)
     ax.title = "Ritz mode curve (angle = $(round(singleResult.angle, digits = 1)) deg) -- " *
                info.label
     return ax

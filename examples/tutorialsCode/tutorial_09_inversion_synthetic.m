@@ -105,7 +105,7 @@ end
 rmse = sqrt(inversion.result.costFunctionValue / inversion.result.nDataPoints);
 fprintf('RMSE %.4f km/s (noise %.4f km/s)\n', rmse, noiseSigma);
 
-%% Step 5b -- second pass from the recovered constants (fixes points matched to the wrong branch from the far guess)
+%% Step 5b -- second pass from the recovered constants (fixes points matched to a neighbouring mode from the far guess; pitfalls OTH6)
 constsPass1 = inversion.result.voigtElasticVec(:)';
 strPass2    = Structure(Material(ElastConsts(constsPass1, symmNo), density, dirMat), calcParams, 'cuPass2', nMaxModes);
 sweepPass2  = Calc.angSweepHS(strPass2, anglesDeg, calcMode, retentionLevel);

@@ -263,7 +263,7 @@ function _modalShapeLayeredPlot(dispField::AbstractMatrix{<:AbstractMatrix{<:Rea
         bands = [(dispField[iDir, ilay], layBottom[ilay], layBottom[ilay] + layHeightFrac[ilay])
                  for ilay in 1:nLay]
         _modalShapeDrawColumn!(axes_[ic], bands, cMap, climLimit)
-        axes_[ic].title = _MODALSHAPE_DIR_NAMES[iDir]
+        axes_[ic].title = _texlabel(_MODALSHAPE_DIR_NAMES[iDir])
     end
 
     return axes_
@@ -352,7 +352,7 @@ function GuliwerrJ.plotPolarisationKey(; ax = nothing, nSub::Integer = 40)
     offs = ((0.0, -0.12), (0.0, -0.12), (0.0, 0.06))
     for k in 1:3
         c = toScreen(ntuple(m -> m == k ? 1.0 : 0.0, 3))
-        text!(ax, c[1] + offs[k][1], c[2] + offs[k][2]; text = labels[k], fontsize = 11,
+        text!(ax, c[1] + offs[k][1], c[2] + offs[k][2]; text = _texlabel(labels[k]), fontsize = 11,
               align = (:center, k == 3 ? :bottom : :top),
               color = Makie.RGBf((0.8 .* base[k, :])...))
     end
@@ -419,7 +419,7 @@ function GuliwerrJ.plotGreenModalShape(greenObj::GreenSolver, forceDir::Integer,
 
     for (ic, iDir) in enumerate(dirs)
         _modalShapeDrawColumn!(axes_[ic], [(dispField[iDir, 1], 0.0, 1.0)], cMap, climLimit)
-        axes_[ic].title = _MODALSHAPE_DIR_NAMES[iDir]
+        axes_[ic].title = _texlabel(_MODALSHAPE_DIR_NAMES[iDir])
     end
 
     return axes_

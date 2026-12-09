@@ -113,7 +113,8 @@ function accepted(pk::AbstractVector{Peak}, threshold)
     return x .>= value
 end
 
-const _STEP_WARNED = Ref(false)
+# Atomic: threads of a sweep reach the check together; atomic_xchg! lets exactly one warn
+const _STEP_WARNED = Threads.Atomic{Bool}(false)
 
 """
     resolveStep(step) -> Float64
@@ -125,10 +126,9 @@ function resolveStep(step::Real)
     (isfinite(step) && step > 0) ||
         throw(ArgumentError("GreenScore.resolveStep: step must be positive and finite; got $step"))
     if step > MAX_STEP + 1e-12
-        if !_STEP_WARNED[]
+        if !Threads.atomic_xchg!(_STEP_WARNED, true)
             @warn "Green axis step $step km/s is above the largest step the existence score " *
                   "(GreenScore) is validated for; using $MAX_STEP km/s. (Shown once per session.)"
-            _STEP_WARNED[] = true
         end
         return Float64(MAX_STEP)
     end

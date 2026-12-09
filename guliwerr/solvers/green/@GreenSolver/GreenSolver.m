@@ -18,6 +18,12 @@ classdef GreenSolver
 %%%       % (with eta = SawSpectrum.ETA) and reads obj.G_eff (G13_eff).
 %%%   obj = GreenSolver.calc(structure, 0, velAxis, 3, 3, 'ScanMode', 'isoFreq', 'Omega0', w0)
 %%%       % fixed frequency, swept |k∥| (layered dispersion)
+%%%   gs  = GreenSolver.setup(structure, angle, 'Eta', 3e-4)
+%%%   obj = GreenSolver.calc(gs, v, 1, 3)
+%%%       % setup once, evaluate many: gs (a GreenSetup) holds the per-(structure,
+%%%       % angle) part and the options Eta/ScanMode/Omega0; each calc(gs, ...) runs
+%%%       % only the per-velocity part and gives the bitwise same object as the
+%%%       % direct call. For single-velocity refinement (e.g. fminbnd on |G_eff|).
 %%%
 %%% Output:
 %%%   obj.G       — G_IJ(+k∥)  (complex), for the requested (forceDir,displDir)
@@ -132,7 +138,8 @@ classdef GreenSolver
 
     %% Static methods
     methods (Static)
-        [obj, dispFieldOut] = calc(structure, angle, velRange, forceDir, displDir, varargin)
+        [obj, dispFieldOut] = calc(structureOrSetup, varargin)
+        gs = setup(structure, angle, varargin)
     end
 
 end

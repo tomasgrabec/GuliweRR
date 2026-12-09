@@ -473,12 +473,12 @@ function _msvBuildBase(angles::Vector{Float64}, cs::AbstractVector; fig = nothin
             cs_i = state.cs[state.currentAngNo]
             if desiredSourceIdx == 1
                 state.modeBox.validator[] = Int
-                state.modeBox.stored_string[] = string(state.currentModeNo)
+                guiSetBoxText!(state.modeBox, string(state.currentModeNo))
                 vel = cs_i.ritzSolver.vels[state.currentModeNo]
                 state.velLabel.text[] = "velocity: $(round(vel, digits = 4)) km/s"
             else
                 state.modeBox.validator[] = Float64
-                state.modeBox.stored_string[] = string(round(state.currentVel, digits = 4))
+                guiSetBoxText!(state.modeBox, string(round(state.currentVel, digits = 4)))
                 state.velLabel.text[] = ""
             end
         finally
@@ -672,7 +672,7 @@ function _msvBuildPlate(angles::Vector{Float64}, cs::AbstractVector; fig = nothi
         state.updatingWidgets[] = true
         try
             state.angleMenu.i_selected[] = state.currentAngNo
-            state.modeBox.stored_string[] = string(state.currentModeNo)
+            guiSetBoxText!(state.modeBox, string(state.currentModeNo))
             ritz = state.cs[state.currentAngNo].ritzSolver
             vel = ritz.vels[state.currentModeNo]
             state.velLabel.text[] = "velocity: $(round(vel, digits = 4)) km/s"
@@ -794,7 +794,7 @@ function _msvBuildIsofreq(angles::Vector{Float64}, structure::Structure, omega0:
     # phase velocity v = omega0/kParRange -- IsofreqModalShapeViewerGUI's kParRange row
     kParBox, kParPrev, kParNext, velLabel = guiIndexStepperRow(mainLayout, 2, "kParRange:")
     kParBox.validator[] = Float64
-    kParBox.stored_string[] = string(kParRange[1])
+    guiSetBoxText!(kParBox, string(kParRange[1]))
 
     forceDirMenu, forceDirPrev, forceDirNext =
         guiDropdownStepperRow(mainLayout, 3, "Force dir:",
@@ -845,7 +845,7 @@ function _msvBuildIsofreq(angles::Vector{Float64}, structure::Structure, omega0:
         state.updatingWidgets[] = true
         try
             state.angleMenu.i_selected[] = state.currentAngNo
-            state.kParBox.stored_string[] = string(state.currentKParVal)
+            guiSetBoxText!(state.kParBox, string(state.currentKParVal))
             vel = state.isofreqOmega0 / state.currentKParVal
             state.velLabel.text[] = "$(round(vel, digits = 3)) km/s"
         finally

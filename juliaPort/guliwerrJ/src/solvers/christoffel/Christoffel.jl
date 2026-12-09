@@ -111,12 +111,75 @@ symmetric LAPACK solver both languages use.
 Eigenvector SIGN is not cross-language reproducible (see [`matrix`](@ref)); compare
 eigenvectors as rays (up to sign) or, for a degenerate pair, as subspaces.
 
+3x3 input (every Christoffel call) goes through [`_symeig3`](@ref), a cyclic Jacobi solver in
+plain Julia, instead of LAPACK: the matrix is tiny, and the per-call cost of LAPACK (workspace
+allocation, dispatch through libblastrampoline, and -- with several threads -- the contention
+of many small calls into one BLAS library) dominated the actual arithmetic (12-17 % of a
+`:full` sweep / an inversion on one thread). Eigenvalues agree with LAPACK's to round-off;
+for a degenerate pair, any orthonormal basis of the subspace is as valid as LAPACK's. Other
+sizes keep LAPACK.
+
 Port of `guliwerr/solvers/christoffel/@Christoffel/Christoffel.m` (`SortedEig`).
 """
 function SortedEig(M::AbstractMatrix{<:Real})
+    size(M) == (3, 3) && return _symeig3(M)
     F = eigen(Symmetric((M .+ M') ./ 2))
     ord = sortperm(F.values; rev = true)
     return F.values[ord], F.vectors[:, ord]
+end
+
+"""
+    _symeig3(M) -> (eigVals, eigVecs)
+
+Eigendecomposition of the symmetrised real 3x3 matrix `(M + M')/2` by cyclic Jacobi
+rotations (Golub & Van Loan, Algorithm 8.5.3), sorted descending like [`SortedEig`](@ref).
+Sweeps until every off-diagonal element is below `eps` times the Frobenius norm (2-4 sweeps
+in practice, at most 20); each rotation is exactly orthogonal, so the eigenvectors are
+orthonormal to round-off, also for a degenerate pair (where LAPACK and this routine may
+return different, equally valid bases of the subspace).
+"""
+function _symeig3(M::AbstractMatrix{<:Real})
+    @inbounds begin
+        a11 = Float64(M[1, 1]); a22 = Float64(M[2, 2]); a33 = Float64(M[3, 3])
+        a12 = (Float64(M[1, 2]) + M[2, 1]) / 2
+        a13 = (Float64(M[1, 3]) + M[3, 1]) / 2
+        a23 = (Float64(M[2, 3]) + M[3, 2]) / 2
+    end
+    A = [a11 a12 a13; a12 a22 a23; a13 a23 a33]
+    V = Matrix{Float64}(I, 3, 3)
+    tol = eps(Float64) * sqrt(a11^2 + a22^2 + a33^2 + 2 * (a12^2 + a13^2 + a23^2))
+    @inbounds for _ in 1:20
+        abs(A[1, 2]) <= tol && abs(A[1, 3]) <= tol && abs(A[2, 3]) <= tol && break
+        for (p, q) in ((1, 2), (1, 3), (2, 3))
+            apq = A[p, q]
+            abs(apq) <= tol && continue
+            tau = (A[q, q] - A[p, p]) / (2 * apq)
+            t = (tau >= 0 ? 1.0 : -1.0) / (abs(tau) + sqrt(1 + tau * tau))
+            c = 1 / sqrt(1 + t * t); s = t * c
+            for k in 1:3                                   # A <- A J (columns p, q)
+                akp = A[k, p]; akq = A[k, q]
+                A[k, p] = c * akp - s * akq
+                A[k, q] = s * akp + c * akq
+            end
+            for k in 1:3                                   # A <- J' A (rows p, q)
+                apk = A[p, k]; aqk = A[q, k]
+                A[p, k] = c * apk - s * aqk
+                A[q, k] = s * apk + c * aqk
+            end
+            A[p, q] = 0.0; A[q, p] = 0.0
+            for k in 1:3                                   # V <- V J
+                vkp = V[k, p]; vkq = V[k, q]
+                V[k, p] = c * vkp - s * vkq
+                V[k, q] = s * vkp + c * vkq
+            end
+        end
+    end
+    d = (A[1, 1], A[2, 2], A[3, 3])
+    o1 = d[1] >= d[2] ? (d[1] >= d[3] ? 1 : 3) : (d[2] >= d[3] ? 2 : 3)
+    o3 = d[1] < d[2] ? (d[1] < d[3] ? 1 : 3) : (d[2] < d[3] ? 2 : 3)
+    o3 == o1 && (o3 = o1 == 3 ? 2 : 3)                     # all equal: any distinct pair
+    o2 = 6 - o1 - o3
+    return [d[o1], d[o2], d[o3]], V[:, [o1, o2, o3]]
 end
 
 # -----------------------------------------------------------------------------------------

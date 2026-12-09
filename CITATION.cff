@@ -12,8 +12,8 @@ message: >-
   of which other paper applies.
 type: software
 title: GuliweRR
-version: 6.0.0
-date-released: "2026-11-16"
+version: 6.0.1
+date-released: "2026-12-09"
 abstract: >-
   Guided Linear Waves by Ritz–Rayleigh — MATLAB and Julia software for
   calculating elastic-wave propagation in anisotropic and layered media,

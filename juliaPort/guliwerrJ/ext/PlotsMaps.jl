@@ -117,24 +117,67 @@ freshly created or supplied by the caller).
 function _maps_newax(ax; xlabel = "", ylabel = "", title = "")
     if ax === nothing
         fig = Figure()
-        ax = Axis(fig[1, 1]; xlabel = xlabel, ylabel = ylabel, title = title)
+        _maps_key_layout!(fig.layout)   # the figure is the map's own: key at fig[1, 2]
+        ax = Axis(fig[1, 1]; xlabel = _texlabel(xlabel), ylabel = _texlabel(ylabel),
+                  title = _texlabel(title))
     else
-        ax.xlabel = xlabel
-        ax.ylabel = ylabel
-        ax.title = title
+        ax.xlabel = _texlabel(xlabel)
+        ax.ylabel = _texlabel(ylabel)
+        ax.title = _texlabel(title)
     end
     return ax
+end
+
+# Layouts that belong to one map axis and its key (colour bar / legend). A map draws its key
+# beside or below the axis only inside such a layout, never in the caller's own grid: there
+# the next cell is someone else's (a second panel at `fig[1, 2]` was
+# squashed to a sliver by the first panel's colour bar). Weak keys: a deleted figure's
+# layouts must not be kept alive (test_gui_leaks.jl).
+const _MAPS_KEY_LAYOUTS = WeakKeyDict{GridLayout,Nothing}()
+
+"""
+    _maps_key_layout!(gl::GridLayout) -> gl
+
+Mark `gl` as holding one map axis plus its key, so [`_maps_key_cells`](@ref) puts the key in
+`gl`'s next column/row instead of nesting the axis again. For layouts made to hold exactly
+one map axis: a fresh figure's (`_maps_newax`) and the GUI viewers' plot slot
+(`guiPlotWithSidePanel`).
+"""
+function _maps_key_layout!(gl::GridLayout)
+    _MAPS_KEY_LAYOUTS[gl] = nothing
+    return gl
+end
+
+"""
+    _maps_own_layout!(ax) -> Union{GridLayout,Nothing}
+
+The layout holding `ax` and its key. If `ax` sits directly in a caller's grid (e.g.
+`Axis(fig[1, 1])` of a multi-panel figure), a nested `GridLayout` is created in `ax`'s own
+cell and `ax` is moved into its `[1, 1]`; the key then goes to that nested layout's `[1, 2]`
+or `[2, 1]`, inside the cell the caller gave the axis. `nothing` for an axis outside any
+layout.
+"""
+function _maps_own_layout!(ax)
+    gc = ax.layoutobservables.gridcontent[]
+    gc === nothing && return nothing
+    haskey(_MAPS_KEY_LAYOUTS, gc.parent) && return gc.parent
+    # fill the cell (`width/height = nothing`): a plain `Auto()` layout can shrink to its
+    # content's natural size (guiGridLayout's docstring, JGUIA)
+    sub = GridLayout(gc.parent[gc.span.rows, gc.span.cols]; width = nothing, height = nothing)
+    sub[1, 1] = ax
+    return _maps_key_layout!(sub)
 end
 
 """
     _maps_key_cells(ax) -> (right, below)
 
-The layout cells immediately to the right of and below `ax` (found as in
-[`_maps_colorbar_beside`](@ref)), where a map's colour bar and legend go, after deleting a
+The layout cells immediately to the right of and below `ax` inside its own key layout
+([`_maps_own_layout!`](@ref)), where a map's colour bar and legend go, after deleting a
 `Colorbar` left in the right cell or a `Legend` left in the one below by an earlier draw -- so
 a viewer switching between a colour-mapped and a legend-keyed map never keeps both.
 """
 function _maps_key_cells(ax)
+    _maps_own_layout!(ax)
     function cells()
         gc = ax.layoutobservables.gridcontent[]
         gc === nothing && return ax.parent[1, end + 1], ax.parent[end + 1, 1]
@@ -168,12 +211,11 @@ end
 """
     _maps_colorbar_beside(ax; colormap, colorrange, label="") -> Colorbar
 
-Places a standalone `Colorbar` in the column immediately to the right of `ax` inside its
-OWN parent `GridLayout`, whether `ax` was just created by [`_maps_newax`](@ref) (column 2 of
-a fresh 1x1 figure) or supplied by the caller already sitting somewhere inside a larger
-multi-panel `Figure` (found via `ax.layoutobservables.gridcontent[]`, which every `Axis`
-placed via `fig[i,j]` populates) -- verified empirically on both a freshly-created axis and
-one nested at `fig[2,3]` of a bigger layout.
+Places a standalone `Colorbar` in the column immediately to the right of `ax` inside `ax`'s
+own key layout ([`_maps_own_layout!`](@ref)): column 2 of a fresh figure made by
+[`_maps_newax`](@ref), column 2 of the GUI viewers' plot slot, or -- for an axis the caller
+put straight into a multi-panel `Figure` -- column 2 of a layout nested in that axis's own
+cell, so the bar never takes the caller's next cell.
 
 A `Colorbar` already in that cell (a viewer redrawing into the same axis) is deleted first,
 so redraws never stack bars. The bar follows later changes to the colour range of the first
@@ -182,9 +224,9 @@ built with fixed `limits`, it would otherwise keep showing the range it was draw
 """
 function _maps_colorbar_beside(ax; colormap, colorrange, label = "")
     pos, _ = _maps_key_cells(ax)
-    cb = Colorbar(pos; colormap = colormap, limits = colorrange, label = label)
+    cb = Colorbar(pos; colormap = colormap, limits = colorrange, label = _texlabel(label))
     for p in ax.scene.plots
-        (p isa Makie.Heatmap || p isa Makie.Scatter) || continue
+        (p isa Makie.Heatmap || p isa Makie.Scatter || p isa Makie.Poly) || continue   # Poly: polar map
         p.colorrange[] isa Makie.Automatic && continue
         on(p.colorrange) do r
             cb.limits[] = (Float64(r[1]), Float64(r[2]))
@@ -195,40 +237,134 @@ function _maps_colorbar_beside(ax; colormap, colorrange, label = "")
 end
 
 """
-    _maps_polar_grid!(ax, angles, radius) -> ax
+    _maps_range_selection(v, lims, argName) -> BitVector
+
+Mask of the samples `v` inside `lims = (lo, hi)` (inclusive; a `NaN` entry, or `lims =
+nothing`, sets no limit on that side) -- port of `plotPolarHeatmap.m`'s local function
+`rangeSelection`, same errors and the same round-off tolerance (`1e-9 * maximum(abs, v)`, so a
+limit typed from a printed sample value keeps that sample).
+"""
+function _maps_range_selection(v::AbstractVector{<:Real}, lims, argName::AbstractString)
+    (lims === nothing || isempty(lims)) && return trues(length(v))
+    (length(lims) == 2 && all(l -> l isa Real, lims)) ||
+        throw(ArgumentError("plotPolarHeatmap: $argName must be (lo, hi), got $(repr(lims))"))
+    lo, hi = Float64(lims[1]), Float64(lims[2])
+    isnan(lo) && (lo = -Inf)
+    isnan(hi) && (hi = Inf)
+    hi <= lo && throw(ArgumentError("Vis:plotPolarHeatmap:invalidRange -- $argName " *
+        "($(lims[1]), $(lims[2])) is empty or inverted."))
+    tol = 1e-9 * maximum(abs, v)
+    sel = (v .>= lo - tol) .& (v .<= hi + tol)
+    count(sel) < min(2, length(v)) && throw(ArgumentError("Vis:plotPolarHeatmap:rangeTooNarrow -- " *
+        "$argName ($(lims[1]), $(lims[2])) keeps $(count(sel)) sample(s); at least 2 are needed to draw a map."))
+    return sel
+end
+
+"""
+    _maps_polar_angle_edges(a, e) -> (e, isFull)
+
+Outer angle edges of a polar heatmap -- port of `plotPolarHeatmap.m`'s local function
+`polarAngleEdges`. `a` are the drawn angles [deg] (monotonic), `e` their cell edges from
+[`pcolorCenteredGrid`](@ref). The outer two edges are moved onto the first/last angle, so the
+wedge never reaches past the swept range; angles that go round the full circle (the gap from
+the last angle back to the first, `360 - span`, is no larger than the largest step) instead
+close one 360-degree disc, the wrap-round gap split between the two end cells (a repeated end
+angle such as `0:30:360` stops at 0 and 360) -- no seam, no overlap.
+"""
+function _maps_polar_angle_edges(a::AbstractVector{<:Real}, e::AbstractVector{<:Real})
+    e = Float64.(collect(e))
+    length(a) < 2 && return e, false   # degenerate single angle -- keep the unit width
+    span = abs(a[end] - a[1])
+    gap = 360.0 - span                 # from the last angle round to the first
+    s = sign(a[end] - a[1])            # angles may decrease (pcolorCenteredGrid allows it)
+    if gap <= maximum(abs.(diff(a))) + 1e-9 * 360
+        gap = max(gap, 0.0)            # span >= 360 (a repeated end angle): stop at the ends
+        e[1] = a[1] - s * gap / 2
+        e[end] = a[end] + s * gap / 2
+        return e, true
+    end
+    e[1] = a[1]
+    e[end] = a[end]
+    return e, false
+end
+
+"""
+    _maps_polar_grid!(ax, angles, radius, isFullCircle = false, innerRing = false) -> gridXY
 
 Hand-drawn radial rings + angular spokes + labels, the decoration a real `PolarAxis` gives
 for free -- needed here because [`plotPolarHeatmap`](@ref) draws on a plain `Axis` (see this
 file's header for why). Port of `guliwerr/visual/@Vis/private/visPcolorCentered.m`'s sibling
 local function `drawPolarGrid` (`plotPolarHeatmap.m`): 4 rings (skipping r=0), spokes every
 30 degrees across the DATA's own angular extent (so a half-disc sweep draws a half-disc grid,
-not a full circle implying data that isn't there).
+not a full circle implying data that isn't there); closed rings for a full circle. With
+`innerRing` (radius cropped from below) the innermost ring is drawn too and the spokes start
+there, so the grid and the axes fit the annulus.
 """
-function _maps_polar_grid!(ax, angles, radius)
+function _maps_polar_grid!(ax, angles, radius, isFullCircle::Bool = false, innerRing::Bool = false)
+    gridXY = Point2f[]   # label anchors and spoke starts, for _maps_fit_polar_limits!
     rMin, rMax = minimum(radius), maximum(radius)
-    rMax <= rMin && return ax   # degenerate single-radius input -- nothing sensible to draw
+    rMax <= rMin && return gridXY   # degenerate single-radius input -- nothing sensible to draw
 
     angMin, angMax = minimum(angles), maximum(angles)
-    thArc = range(angMin, angMax, length = 200)
+    thArc = isFullCircle ? range(0.0, 360.0, length = 200) : range(angMin, angMax, length = 200)
     gridColor = RGBf(0.55, 0.55, 0.55)
 
     nRings = 4
-    ringRadii = collect(range(rMin, rMax, length = nRings + 1))[2:end]   # skip r=0
+    ringRadii = collect(range(rMin, rMax, length = nRings + 1))
+    innerRing || popfirst!(ringRadii)   # skip the innermost sample unless it is a cropped inner edge
     for r in ringRadii
         lines!(ax, r .* cosd.(thArc), r .* sind.(thArc); color = gridColor, linewidth = 0.75)
-        text!(ax, r * cosd(thArc[end]), r * sind(thArc[end]); text = string(round(r, sigdigits = 3)),
-              color = gridColor, fontsize = 10, align = (:left, :top))
+        anchor = Point2f(r * cosd(thArc[end]), r * sind(thArc[end]))
+        push!(gridXY, anchor)
+        text!(ax, anchor; text = " " * _maps_fmt_g(r, 3),   # MATLAB sprintf(' %.3g'), above the anchor
+              color = gridColor, fontsize = 10, align = (:left, :bottom))
     end
 
     angStep = 30.0
     angTicks = collect(angMin:angStep:angMax)
-    (isempty(angTicks) || angTicks[end] != angMax) && push!(angTicks, angMax)
+    if isFullCircle
+        filter!(t -> t < angMin + 360 - 1e-9, angTicks)   # no second spoke on top of the first
+    elseif isempty(angTicks) || angTicks[end] != angMax
+        push!(angTicks, angMax)
+    end
+    rSpoke0 = innerRing ? rMin : 0.0   # empty centre: the spokes start at the annulus
     for a in angTicks
-        lines!(ax, [0.0, rMax * cosd(a)], [0.0, rMax * sind(a)]; color = gridColor, linewidth = 0.75)
-        text!(ax, 1.06 * rMax * cosd(a), 1.06 * rMax * sind(a); text = string(round(a, digits = 3), "°"),
+        lines!(ax, [rSpoke0, rMax] .* cosd(a), [rSpoke0, rMax] .* sind(a); color = gridColor, linewidth = 0.75)
+        anchor = Point2f(1.06 * rMax * cosd(a), 1.06 * rMax * sind(a))
+        push!(gridXY, Point2f(rSpoke0 * cosd(a), rSpoke0 * sind(a)), anchor)
+        text!(ax, anchor; text = _maps_fmt_g(a, 6) * "°",   # MATLAB sprintf('%g')
               color = gridColor, fontsize = 10, align = (:center, :center))
     end
-    return ax
+    return gridXY
+end
+
+"""
+    _maps_fmt_g(x, sig) -> String
+
+`x` to `sig` significant digits without a trailing `.0` -- MATLAB's `%.<sig>g` for the polar
+grid labels (`2`, `1.67`, `90°`, not `2.0`, `90.0°`).
+"""
+function _maps_fmt_g(x::Real, sig::Integer)
+    v = round(Float64(x); sigdigits = sig)
+    return isinteger(v) && abs(v) < 1e15 ? string(Int(v)) : string(v)
+end
+
+"""
+    _maps_fit_polar_limits!(ax, pts) -> Nothing
+
+Fix `ax`'s limits to the drawn cells, grid and label anchors `pts` plus a margin of 6 % of the
+larger span for the label text -- port of `plotPolarHeatmap.m`'s `fitPolarLimits`. Makie's
+auto limits count only a label's anchor, so the outer spoke labels (at 1.06 x rMax) were cut
+at the axis edge.
+"""
+function _maps_fit_polar_limits!(ax, pts)
+    isempty(pts) && return nothing
+    xs, ys = first.(pts), last.(pts)
+    span = max(maximum(xs) - minimum(xs), maximum(ys) - minimum(ys))
+    span > 0 || return nothing   # degenerate (a point) -- leave the auto limits
+    pad = 0.06 * span
+    limits!(ax, minimum(xs) - pad, maximum(xs) + pad, minimum(ys) - pad, maximum(ys) + pad)
+    return nothing
 end
 
 # -----------------------------------------------------------------------------------------
@@ -237,13 +373,27 @@ end
 
 """
     GuliwerrJ.plotPolarHeatmap(angles, radius, C; ax = nothing,
-                                colormap = :viridis, colorrange = nothing) -> Axis
+                                colormap = :viridis, colorrange = nothing,
+                                angRange = nothing, radRange = nothing) -> Axis
 
 Generic (angle, radius, colour) map drawn in polar form on a plain Cartesian `Axis` -- see
 this file's header for why `PolarAxis` is not used here. `angles` [deg], `radius`
 (nonnegative), `C` is `[length(radius) x length(angles)]`, already scaled by the caller
 (colour scaling is this function's caller's job, matching MATLAB's own docstring: "Colour
 scaling..., colormap, clim and colorbar are left to the CALLER").
+
+`angRange = (lo, hi)` [deg] draws only the angle samples inside it (inclusive; a `NaN` entry
+is that limit from the data), `radRange` the same for the radius -- MATLAB's optional 5th/6th
+arguments. The radius stays the true radius (no re-basing), so a `radRange` minimum above
+the smallest radius leaves an empty centre; the grid follows the drawn ranges (the innermost
+ring marks a cropped inner edge, the spokes start there). An inverted range, or one keeping
+fewer than 2 samples of an axis that has more, throws (`Vis:plotPolarHeatmap:invalidRange` /
+`:rangeTooNarrow`). A caller that crops scales the WHOLE map first (and passes `colorrange`),
+so a crop never changes the colours, as [`plotDispersionMap`](@ref) does.
+
+The outer angle edges sit on the first/last drawn angle, so the wedge never reaches past the
+swept range; angles that go round the full circle close one 360-degree disc instead
+(`_maps_polar_angle_edges`).
 
 `colormap`/`colorrange` are extra optional keywords beyond the stub's documented
 `(angles, radius, C; ax=nothing)` -- an additive, backward-compatible extension (not part of
@@ -255,7 +405,8 @@ EXACT colour treatment their own Cartesian branch uses, for a consistent look be
 """
 function GuliwerrJ.plotPolarHeatmap(angles::AbstractVector{<:Real}, radius::AbstractVector{<:Real},
                                      C::AbstractMatrix{<:Real}; ax = nothing,
-                                     colormap = :viridis, colorrange = nothing)
+                                     colormap = :viridis, colorrange = nothing,
+                                     angRange = nothing, radRange = nothing)
     all(isfinite, angles) || throw(ArgumentError("plotPolarHeatmap: angles must be finite"))
     all(isfinite, radius) || throw(ArgumentError("plotPolarHeatmap: radius must be finite"))
     all(>=(0), radius) || throw(ArgumentError("plotPolarHeatmap: radius must be nonnegative"))
@@ -263,7 +414,16 @@ function GuliwerrJ.plotPolarHeatmap(angles::AbstractVector{<:Real}, radius::Abst
         throw(ArgumentError("plotPolarHeatmap:incorrectSize -- C must be " *
             "$(length(radius))x$(length(angles)), got $(size(C))"))
 
+    # crop to the requested ranges
+    angSel = _maps_range_selection(angles, angRange, "angRange")
+    radSel = _maps_range_selection(radius, radRange, "radRange")
+    innerRing = minimum(radius[radSel]) > minimum(radius)   # cropped from below: mark the inner edge
+    angles = angles[angSel]
+    radius = radius[radSel]
+    C = C[radSel, angSel]
+
     angEdges, radEdges, _ = pcolorCenteredGrid(angles, radius, C)
+    angEdges, isFullCircle = _maps_polar_angle_edges(angles, angEdges)   # wedge stops at the range
     radEdges = max.(radEdges, 0.0)   # an extrapolated inner edge can dip below the innermost
                                        # sample; negative radius is meaningless here
 
@@ -291,7 +451,8 @@ function GuliwerrJ.plotPolarHeatmap(angles::AbstractVector{<:Real}, radius::Abst
     axOut.aspect = DataAspect()
     hidedecorations!(axOut)
     hidespines!(axOut)
-    _maps_polar_grid!(axOut, angles, radius)
+    gridXY = _maps_polar_grid!(axOut, angles, radius, isFullCircle, innerRing)
+    _maps_fit_polar_limits!(axOut, vcat([pt for q in polys for pt in q.exterior], gridXY))
     return axOut
 end
 
@@ -343,15 +504,22 @@ end
 # -----------------------------------------------------------------------------------------
 
 """
-    _maps_isofreq_heatmap(slice, scaleMode, climRange, plotType, ax) -> Axis
+    _maps_isofreq_heatmap(slice, scaleMode, climRange, plotType, ax, polarRange = nothing) -> Axis
 
 Shared angle x kParRange Green `|G|` heatmap, used both directly (`CalcIsofreqAngSweepLayered`)
 and for one selected omega0 slice of `CalcFreqAngSweep2Layered`. Port of
 `guliwerr/visual/@Vis/plotDispersionMap.m`'s local function `plotIsofreqAngSweepHeatmap`.
+`polarRange` crops the polar view AFTER the colour scaling (see [`plotDispersionMap`](@ref)).
 """
-function _maps_isofreq_heatmap(slice, scaleMode::Symbol, climRange, plotType::Symbol, ax)
+function _maps_isofreq_heatmap(slice, scaleMode::Symbol, climRange, plotType::Symbol, ax,
+                               polarRange = nothing)
     visValidateChoice(scaleMode, (:log, :linear), "plotDispersionMap", "scaleMode")
     visValidateChoice(plotType, (:cartesian, :polar), "plotDispersionMap", "plotType")
+    polarRange === nothing || isempty(polarRange) || length(polarRange) == 4 ||
+        throw(ArgumentError("plotDispersionMap: polarRange must be (aMin, aMax, kMin, kMax), " *
+                            "got $(repr(polarRange))"))
+    angRange, kRange = (polarRange === nothing || isempty(polarRange)) ? (nothing, nothing) :
+                       ((polarRange[1], polarRange[2]), (polarRange[3], polarRange[4]))
 
     plotData, cbLabel = scaleGreenData(slice.absGMap, scaleMode, "G_{33}")
     colorrange = scaleMode === :log ? (Float64(climRange[1]), Float64(climRange[2])) :
@@ -363,8 +531,11 @@ function _maps_isofreq_heatmap(slice, scaleMode::Symbol, climRange, plotType::Sy
                  colormap = _MAPS_GREEN_CMAP, colorrange = colorrange)
         a
     else
+        # colorrange comes from the WHOLE map (log: climRange; linear: its extrema), so a
+        # crop leaves the colours as they are
         GuliwerrJ.plotPolarHeatmap(slice.angles, slice.kParRange, plotData;
-                                    ax = ax, colormap = _MAPS_GREEN_CMAP, colorrange = colorrange)
+                                    ax = ax, colormap = _MAPS_GREEN_CMAP, colorrange = colorrange,
+                                    angRange = angRange, radRange = kRange)
     end
 
     _maps_colorbar_beside(axOut; colormap = _MAPS_GREEN_CMAP, colorrange = colorrange,
@@ -375,18 +546,19 @@ end
 """
     GuliwerrJ.plotDispersionMap(sweepResult::CalcWavevecAngSweep2Layered, omegaIdx = 1,
                                  scaleMode = :log, climRange = (-5.0, -2.0),
-                                 plotType = :cartesian; ax = nothing) -> Axis
+                                 plotType = :cartesian; ax = nothing, polarRange = nothing) -> Axis
 
 isoWavevec 2D case: scatter of classified SAW points (angle, wavelength), coloured by LOCAL
 RANK within each point's own cluster (`sawVelMap2D[iw,ia]` is already velocity-sorted
 ascending, so rank is position in that array). These are ranks, not tracked branches -- for
 connected branch lines use `plotDispersionCurves`. No Green magnitude here, so
-`scaleMode`/`climRange`/`plotType` are ignored: always a Cartesian scatter, matching MATLAB.
+`scaleMode`/`climRange`/`plotType`/`polarRange` are ignored: always a Cartesian scatter,
+matching MATLAB.
 """
 function GuliwerrJ.plotDispersionMap(sweepResult::CalcWavevecAngSweep2Layered,
                                       omegaIdx::Integer = 1, scaleMode::Symbol = :log,
                                       climRange = (-5.0, -2.0), plotType::Symbol = :cartesian;
-                                      ax = nothing)
+                                      ax = nothing, polarRange = nothing)
     nWav, nAngles = size(sweepResult.sawVelMap2D)
     allAng = Float64[]
     allWav = Float64[]
@@ -410,20 +582,21 @@ end
 """
     GuliwerrJ.plotDispersionMap(sweepResult::CalcFreqAngSweep2Layered, omegaIdx = 1,
                                  scaleMode = :log, climRange = (-5.0, -2.0),
-                                 plotType = :cartesian; ax = nothing) -> Axis
+                                 plotType = :cartesian; ax = nothing, polarRange = nothing) -> Axis
 
 isoFreq 2D case (angle x omega0, each omega0 its own angle x kParRange Green `|G|` heatmap
-slice): plots ONE selected `omegaIdx` slice.
+slice): plots ONE selected `omegaIdx` slice. `polarRange` as for the
+`CalcIsofreqAngSweepLayered` method.
 """
 function GuliwerrJ.plotDispersionMap(sweepResult::CalcFreqAngSweep2Layered,
                                       omegaIdx::Integer = 1, scaleMode::Symbol = :log,
                                       climRange = (-5.0, -2.0), plotType::Symbol = :cartesian;
-                                      ax = nothing)
+                                      ax = nothing, polarRange = nothing)
     (1 <= omegaIdx <= length(sweepResult.omega0List)) ||
         throw(ArgumentError("plotDispersionMap: omegaIdx must be an integer in " *
             "1:$(length(sweepResult.omega0List)), got $omegaIdx"))
     slice = sweepResult.sweeps[omegaIdx]
-    axOut = _maps_isofreq_heatmap(slice, scaleMode, climRange, plotType, ax)
+    axOut = _maps_isofreq_heatmap(slice, scaleMode, climRange, plotType, ax, polarRange)
     axOut.title = "omega0 = $(round(sweepResult.omega0List[omegaIdx], sigdigits = 4))"
     return axOut
 end
@@ -431,32 +604,40 @@ end
 """
     GuliwerrJ.plotDispersionMap(sweepResult::CalcIsofreqAngSweepLayered, omegaIdx = 1,
                                  scaleMode = :log, climRange = (-5.0, -2.0),
-                                 plotType = :cartesian; ax = nothing) -> Axis
+                                 plotType = :cartesian; ax = nothing, polarRange = nothing) -> Axis
 
 isoFreq, one omega0 (angle x kParRange): Green `|G|` heatmap, the same `ColMapGrayOrange`
 treatment [`plotGreenMap`](@ref) uses. `omegaIdx` is ignored (no outer omega0 loop here).
+
+`polarRange = (aMin, aMax, kMin, kMax)` -- MATLAB's 7th argument: with `plotType = :polar`,
+draw only the angles in `[aMin, aMax]` [deg] and the kParRange samples in `[kMin, kMax]`
+([`plotPolarHeatmap`](@ref)'s `angRange`/`radRange`; a `NaN` entry is that limit from the
+data). kParRange stays the true radius, so a `kMin` above the smallest kParRange leaves an
+empty centre. The colour data are scaled on the WHOLE map before cropping (`:log` stays
+normalised to the map's own peak, `:linear` keeps the whole map's extrema), so a crop never
+changes the colours. Ignored for `:cartesian`, where axis limits do the same job.
 """
 function GuliwerrJ.plotDispersionMap(sweepResult::CalcIsofreqAngSweepLayered,
                                       omegaIdx::Integer = 1, scaleMode::Symbol = :log,
                                       climRange = (-5.0, -2.0), plotType::Symbol = :cartesian;
-                                      ax = nothing)
-    return _maps_isofreq_heatmap(sweepResult, scaleMode, climRange, plotType, ax)
+                                      ax = nothing, polarRange = nothing)
+    return _maps_isofreq_heatmap(sweepResult, scaleMode, climRange, plotType, ax, polarRange)
 end
 
 """
     GuliwerrJ.plotDispersionMap(sweepResult::CalcIsofreqSingleLayered, omegaIdx = 1,
                                  scaleMode = :log, climRange = nothing,
-                                 plotType = :cartesian; ax = nothing) -> Axis
+                                 plotType = :cartesian; ax = nothing, polarRange = nothing) -> Axis
 
 isoFreq, one angle, one omega0 (kParRange only): 1D line, `|G_{33}|` (scaled) vs. kParRange.
-No angle axis at all, so `omegaIdx`/`plotType` are ignored: always a Cartesian line.
+No angle axis at all, so `omegaIdx`/`plotType`/`polarRange` are ignored: always a Cartesian line.
 `climRange` is the y-range for `:log`, default `(-5, 0)` (the normalised peak sits at 0);
 the x-range always spans the whole kParRange.
 """
 function GuliwerrJ.plotDispersionMap(sweepResult::CalcIsofreqSingleLayered,
                                       omegaIdx::Integer = 1, scaleMode::Symbol = :log,
                                       climRange = nothing, plotType::Symbol = :cartesian;
-                                      ax = nothing)
+                                      ax = nothing, polarRange = nothing)
     visValidateChoice(scaleMode, (:log, :linear), "plotDispersionMap", "scaleMode")
     plotData, yLabelStr = scaleGreenData(sweepResult.absG, scaleMode, "G_{33}")
     axOut = _maps_newax(ax; xlabel = "kParRange", ylabel = yLabelStr)
